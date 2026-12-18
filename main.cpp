@@ -19,7 +19,6 @@
 #include <fstream>
 #include <iostream>
 #include <istream>
-#include <limits>
 #include <ostream>
 #include <random>
 #include <sstream>
@@ -399,7 +398,6 @@ constexpr int kRowSpacing = 2;
 constexpr int kColumnSpacing = 5;
 constexpr int kTileWidth = 4;
 constexpr int kGameOverRow = 10;
-constexpr int kBestScoreRow = 11;
 constexpr int kTickMs = 10;
 
 using Board = std::array<std::array<int, kBoardSize>, kBoardSize>;
@@ -423,6 +421,7 @@ const char kHistoryDirectory[] = "histories";
 const char kRecordDirectory[] = "records";
 const char kRecordSuffix[] = ".record";
 constexpr std::size_t kRecordsPerPage = 8;
+constexpr std::size_t kLeaderboardPageSize = 8;
 const std::vector<int> kNewTileValues{2, 2, 2, 2, 2, 2, 2, 2, 2, 4};
 
 Board board{};
@@ -666,11 +665,9 @@ bool readUsername() {
     return false;
 }
 
-std::pair<std::string, int> findBestScore() {
+std::vector<std::pair<std::string, int>> loadScoreboard() {
     const std::string suffix = ".score";
-    int bestScore = std::numeric_limits<int>::lowest();
-    std::string bestName;
-    bool found = false;
+    std::vector<std::pair<std::string, int>> scores;
 
     const std::vector<std::string> files = platform::listFiles(kScoreDirectory);
     for (const std::string& fileName : files) {
@@ -688,15 +685,19 @@ std::pair<std::string, int> findBestScore() {
         int value = 0;
         if (!(in >> value)) continue;
 
-        if (!found || value > bestScore) {
-            found = true;
-            bestScore = value;
-            bestName = fileName.substr(0, fileName.size() - suffix.size());
-        }
+        scores.push_back(std::make_pair(
+            fileName.substr(0, fileName.size() - suffix.size()), value));
     }
 
-    if (!found) return std::make_pair(std::string(), bestScore);
-    return std::make_pair(bestName, bestScore);
+    std::sort(scores.begin(), scores.end(),
+              [](const std::pair<std::string, int>& left,
+                 const std::pair<std::string, int>& right) {
+                  if (left.second != right.second) {
+                      return left.second > right.second;
+                  }
+                  return left.first < right.first;
+              });
+    return scores;
 }
 
 bool archiveHistory() {
@@ -973,14 +974,6 @@ void showGameOver() {
     platform::gotoxy(kGameOverRow, 0);
     writePadded("Game Over  Enter:menu", kStatusWidth);
 
-    const std::pair<std::string, int> best = findBestScore();
-    std::string bestLine;
-    if (!best.first.empty()) {
-        bestLine = best.first + ' ' + std::to_string(best.second);
-    }
-    platform::gotoxy(kBestScoreRow, 0);
-    writePadded(bestLine.substr(0, kStatusWidth), kStatusWidth);
-
     std::string notice;
     if (!archived) {
         notice = "Archive failed.";
@@ -1154,6 +1147,94 @@ bool initializeRecord() {
     return false;
 }
 
+void drawLeaderboard(const std::vector<std::pair<std::string, int>>& scores,
+                     std::size_t page) {
+    const std::size_t pageCount =
+        (scores.size() + kLeaderboardPageSize - 1) / kLeaderboardPageSize;
+
+    platform::clearScreen();
+    platform::gotoxy(0, 0);
+    const std::string header = "Leaderboard " + std::to_string(page + 1) +
+                               '/' + std::to_string(pageCount);
+    writePadded(header, kStatusWidth);
+
+    for (std::size_t row = 0; row < kLeaderboardPageSize; ++row) {
+        platform::gotoxy(1 + static_cast<int>(row), 0);
+        const std::size_t index = page * kLeaderboardPageSize + row;
+        std::string line;
+        if (index < scores.size()) {
+            const std::string& name = scores[index].first;
+            const std::string scoreText = std::to_string(scores[index].second);
+            const std::string prefix = std::to_string(index + 1) + ". ";
+
+            std::size_t room = 0;
+            if (kStatusWidth > prefix.size() + scoreText.size()) {
+                room = static_cast<std::size_t>(kStatusWidth) - prefix.size() -
+                       scoreText.size();
+            }
+            line = prefix + name.substr(0, room);
+            if (line.size() + scoreText.size() <
+                static_cast<std::size_t>(kStatusWidth)) {
+                line.append(static_cast<std::size_t>(kStatusWidth) -
+                                line.size() - scoreText.size(),
+                            ' ');
+            }
+            line += scoreText;
+        }
+        writePadded(line.substr(0, kStatusWidth), kStatusWidth);
+    }
+
+    platform::gotoxy(1 + static_cast<int>(kLeaderboardPageSize), 0);
+    writePadded("a:previous d:next", kStatusWidth);
+    platform::gotoxy(2 + static_cast<int>(kLeaderboardPageSize), 0);
+    writePadded("q:back", kStatusWidth);
+    platform::gotoxy(3 + static_cast<int>(kLeaderboardPageSize), 0);
+    writePadded("", kStatusWidth);
+    std::cout << std::flush;
+}
+
+void showLeaderboard() {
+    platform::enableRawInput();
+    const std::vector<std::pair<std::string, int>> scores = loadScoreboard();
+
+    if (scores.empty()) {
+        platform::clearScreen();
+        platform::setCursorVisible(true);
+        platform::gotoxy(0, 0);
+        std::cout << "No scores found.\nPress Enter to return menu..."
+                  << std::flush;
+        platform::waitForEnter();
+        return;
+    }
+
+    const std::size_t pageCount =
+        (scores.size() + kLeaderboardPageSize - 1) / kLeaderboardPageSize;
+    std::size_t page = 0;
+    drawLeaderboard(scores, page);
+
+    while (!platform::interrupted() && !platform::inputClosed()) {
+        if (!platform::keyAvailable()) {
+            platform::sleepMs(kTickMs);
+            continue;
+        }
+
+        const int key = platform::readKey();
+        if (key < 0) break;
+
+        const char ch = static_cast<char>(key);
+        if (ch == 'q') {
+            return;
+        }
+        if (ch == 'a' && page > 0) {
+            --page;
+            drawLeaderboard(scores, page);
+        } else if (ch == 'd' && page + 1 < pageCount) {
+            ++page;
+            drawLeaderboard(scores, page);
+        }
+    }
+}
+
 } // namespace
 
 int gameMain() {
@@ -1225,7 +1306,8 @@ char getMenuKey() {
     std::cout << "Press number key to choose mode.\n"
               << "1.play\n"
               << "2.watch record\n"
-              << "3.exit\n";
+              << "3.scoreboard\n"
+              << "4.exit\n";
     while (!platform::interrupted() && !platform::inputClosed()) {
         if (!platform::keyAvailable()) {
             platform::sleepMs(kTickMs);
@@ -1233,7 +1315,7 @@ char getMenuKey() {
         }
         const int key = platform::readKey();
         const char ch = static_cast<char>(key);
-        if (ch == '1' || ch == '2' || ch=='3') {
+        if (ch == '1' || ch == '2' || ch == '3' || ch == '4') {
             return ch;
         }
     }
@@ -1273,6 +1355,8 @@ int main() {
         } else if (key == '2') {
             if (watchRecord()) return 1;
         } else if (key == '3') {
+            showLeaderboard();
+        } else if (key == '4') {
             return 0;
         } else {
             return 0;
