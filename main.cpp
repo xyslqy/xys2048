@@ -17,6 +17,7 @@
 #include <iostream>
 #include <limits>
 #include <random>
+#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -386,7 +387,15 @@ int a[5][5], b[5][5], lst[5][5], old[5][5];
 bool overflg = false;
 
 using Board = std::array<std::array<int, 4>, 4>;
-std::vector<Board> history;
+
+struct HistoryEntry {
+    Board board;
+    int score;
+};
+
+const char kHistoryMagic[] = "HISTORY_V2";
+
+std::vector<HistoryEntry> history;
 
 int score = 0, maxscore = 0;
 std::string name, scorePath, historyPath;
@@ -407,6 +416,11 @@ void applyBoard(const Board& board) {
             a[i][j] = board[i][j];
         }
     }
+}
+
+void applyHistoryEntry(const HistoryEntry& entry) {
+    applyBoard(entry.board);
+    score = entry.score;
 }
 
 bool readUsername() {
@@ -517,21 +531,25 @@ void span() {
 }
 
 void saveHistory() {
-    history.push_back(currentBoard());
+    HistoryEntry entry;
+    entry.board = currentBoard();
+    entry.score = score;
+    history.push_back(entry);
 
     std::ofstream historyFile(historyPath.c_str());
     if (!historyFile) return;
+    historyFile << kHistoryMagic << '\n';
     historyFile << history.size() << '\n';
     for (std::size_t k = 0; k < history.size(); k++) {
         for (int i = 0; i < 4; i++) {
             for (int j = 0; j < 4; j++) {
-                historyFile << history[k][i][j] << ' ';
+                historyFile << history[k].board[i][j] << ' ';
             }
             historyFile << '\n';
         }
+        historyFile << history[k].score << '\n';
         historyFile << '\n';
     }
-    historyFile << score << '\n';
 }
 
 bool loadHistory() {
@@ -540,11 +558,40 @@ bool loadHistory() {
     std::ifstream historyFile(historyPath.c_str());
     if (!historyFile) return false;
 
-    std::size_t loadedCount = 0;
-    if (!(historyFile >> loadedCount)) return false;
-    if (loadedCount == 0) return false;
+    std::string header;
+    if (!(historyFile >> header)) return false;
 
-    std::vector<Board> loaded;
+    if (header == kHistoryMagic) {
+        std::size_t loadedCount = 0;
+        if (!(historyFile >> loadedCount)) return false;
+        if (loadedCount == 0) return false;
+
+        std::vector<HistoryEntry> loaded;
+        for (std::size_t k = 0; k < loadedCount; k++) {
+            HistoryEntry entry;
+            for (int i = 0; i < 4; i++) {
+                for (int j = 0; j < 4; j++) {
+                    if (!(historyFile >> entry.board[i][j])) return false;
+                }
+            }
+            if (!(historyFile >> entry.score)) return false;
+            loaded.push_back(entry);
+        }
+
+        history.swap(loaded);
+        applyHistoryEntry(history.back());
+        return true;
+    }
+
+    // Old unversioned format: count, boards..., final score.
+    std::istringstream countStream(header);
+    std::size_t loadedCount = 0;
+    if (!(countStream >> loadedCount)) return false;
+    if (loadedCount == 0) return false;
+    char extra = 0;
+    if (countStream >> extra) return false;
+
+    std::vector<Board> boards;
     for (std::size_t k = 0; k < loadedCount; k++) {
         Board board;
         for (int i = 0; i < 4; i++) {
@@ -552,15 +599,22 @@ bool loadHistory() {
                 if (!(historyFile >> board[i][j])) return false;
             }
         }
-        loaded.push_back(board);
+        boards.push_back(board);
     }
 
     int loadedScore = 0;
     if (!(historyFile >> loadedScore)) return false;
 
+    std::vector<HistoryEntry> loaded;
+    for (std::size_t k = 0; k < boards.size(); k++) {
+        HistoryEntry entry;
+        entry.board = boards[k];
+        entry.score = loadedScore;
+        loaded.push_back(entry);
+    }
+
     history.swap(loaded);
-    score = loadedScore;
-    applyBoard(history.back());
+    applyHistoryEntry(history.back());
     return true;
 }
 
@@ -622,7 +676,7 @@ void calc() {
 
     if (c == 'z' && history.size() > 1 && !overflg) {
         history.pop_back();
-        applyBoard(history.back());
+        applyHistoryEntry(history.back());
     }
 }
 
