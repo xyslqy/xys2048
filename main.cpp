@@ -6,10 +6,13 @@
 //   cl /std:c++14 /EHsc main.cpp
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cerrno>
 #include <cstddef>
+#include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <fstream>
 #include <iostream>
 #include <limits>
@@ -190,7 +193,8 @@ void gotoxy(int y, int x) {
 void setConsoleFont(int) {}
 
 bool setConsoleSize(int, int) {
-    // Terminals do not provide a portable way to resize the window or set a font.
+    // Terminals do not provide a portable way to resize the window or set a
+    // font.
     return false;
 }
 
@@ -328,6 +332,17 @@ bool createDirectory(const std::string& path) {
 #endif
 }
 
+bool fileExists(const std::string& path) {
+#if defined(_WIN32)
+    const DWORD attributes = GetFileAttributesA(path.c_str());
+    return attributes != INVALID_FILE_ATTRIBUTES &&
+           (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0;
+#else
+    struct stat info;
+    return ::stat(path.c_str(), &info) == 0 && S_ISREG(info.st_mode);
+#endif
+}
+
 std::vector<std::string> listFiles(const std::string& dir) {
     std::vector<std::string> files;
 
@@ -355,7 +370,8 @@ std::vector<std::string> listFiles(const std::string& dir) {
 
         struct stat info;
         const std::string fullPath = joinPath(dir, fname);
-        if (::stat(fullPath.c_str(), &info) != 0 || S_ISDIR(info.st_mode)) continue;
+        if (::stat(fullPath.c_str(), &info) != 0 || S_ISDIR(info.st_mode))
+            continue;
         files.push_back(fname);
     }
     ::closedir(directory);
@@ -368,9 +384,30 @@ std::vector<std::string> listFiles(const std::string& dir) {
 
 int a[5][5], b[5][5], lst[5][5], old[5][5];
 bool overflg = false;
-int history[50000][5][5], hispos = 0;
+
+using Board = std::array<std::array<int, 4>, 4>;
+std::vector<Board> history;
+
 int score = 0, maxscore = 0;
-std::string name;
+std::string name, scorePath, historyPath;
+
+Board currentBoard() {
+    Board board;
+    for (int i = 0; i < 4; i++) {
+        for (int j = 0; j < 4; j++) {
+            board[i][j] = a[i][j];
+        }
+    }
+    return board;
+}
+
+void applyBoard(const Board& board) {
+    for (int i = 0; i < 4; i++) {
+        for (int j = 0; j < 4; j++) {
+            a[i][j] = board[i][j];
+        }
+    }
+}
 
 bool readUsername() {
     while (!platform::interrupted() && !platform::inputClosed()) {
@@ -382,22 +419,36 @@ bool readUsername() {
         if (first == std::string::npos) continue;
 
         const std::size_t last = line.find_first_of(" \t\r\n", first);
-        name = line.substr(
-            first, last == std::string::npos ? std::string::npos : last - first);
+        name = line.substr(first, last == std::string::npos ? std::string::npos
+                                                            : last - first);
         return true;
     }
     return false;
 }
 
-int load() {
-    std::ifstream f(name.c_str());
+const char* current_datetime() {
+    static thread_local char buf[64];
+    std::time_t now = std::time(nullptr);
+    std::tm* lt = std::localtime(&now);
+    if (!lt) {
+        buf[0] = '\0';
+        return buf;
+    }
+    if (std::strftime(buf, sizeof buf, "%Y-%m-%d_%H-%M-%S", lt) == 0) {
+        buf[0] = '\0';
+    }
+    return buf;
+}
+
+int loadScore() {
+    std::ifstream f(scorePath.c_str());
     int v = 0;
     if (f) f >> v;
     return v;
 }
 
-void save(int v) {
-    std::ofstream f(name.c_str());
+void saveScore(int v) {
+    std::ofstream f(scorePath.c_str());
     if (f) f << v;
 }
 
@@ -411,8 +462,8 @@ void input() {
     if (key < 0) return;
 
     const char keyChar = static_cast<char>(key);
-    if (keyChar == 'w' || keyChar == 'a' || keyChar == 's' ||
-        keyChar == 'd' || keyChar == 'z') {
+    if (keyChar == 'w' || keyChar == 'a' || keyChar == 's' || keyChar == 'd' ||
+        keyChar == 'z') {
         c = keyChar;
         hasinput = true;
     }
@@ -466,10 +517,76 @@ void span() {
 }
 
 void saveHistory() {
-    hispos++;
+    history.push_back(currentBoard());
+
+    std::ofstream historyFile(historyPath.c_str());
+    if (!historyFile) return;
+    historyFile << history.size() << '\n';
+    for (std::size_t k = 0; k < history.size(); k++) {
+        for (int i = 0; i < 4; i++) {
+            for (int j = 0; j < 4; j++) {
+                historyFile << history[k][i][j] << ' ';
+            }
+            historyFile << '\n';
+        }
+        historyFile << '\n';
+    }
+    historyFile << score << '\n';
+}
+
+bool loadHistory() {
+    if (!platform::fileExists(historyPath)) return false;
+
+    std::ifstream historyFile(historyPath.c_str());
+    if (!historyFile) return false;
+
+    std::size_t loadedCount = 0;
+    if (!(historyFile >> loadedCount)) return false;
+    if (loadedCount == 0) return false;
+
+    std::vector<Board> loaded;
+    for (std::size_t k = 0; k < loadedCount; k++) {
+        Board board;
+        for (int i = 0; i < 4; i++) {
+            for (int j = 0; j < 4; j++) {
+                if (!(historyFile >> board[i][j])) return false;
+            }
+        }
+        loaded.push_back(board);
+    }
+
+    int loadedScore = 0;
+    if (!(historyFile >> loadedScore)) return false;
+
+    history.swap(loaded);
+    score = loadedScore;
+    applyBoard(history.back());
+    return true;
+}
+
+void turnB() {
+    std::memcpy(b, a, sizeof(a));
     for (int i = 0; i < 4; i++) {
         for (int j = 0; j < 4; j++) {
-            history[hispos][i][j] = a[i][j];
+            a[i][j] = b[3 - i][j];
+        }
+    }
+}
+
+void turnR() {
+    std::memcpy(b, a, sizeof(a));
+    for (int i = 0; i < 4; i++) {
+        for (int j = 0; j < 4; j++) {
+            a[i][j] = b[3 - j][i];
+        }
+    }
+}
+
+void turnL() {
+    std::memcpy(b, a, sizeof(a));
+    for (int i = 0; i < 4; i++) {
+        for (int j = 0; j < 4; j++) {
+            a[i][j] = b[j][3 - i];
         }
     }
 }
@@ -483,49 +600,19 @@ void calc() {
         run();
     }
     if (c == 's') {
-        std::memcpy(b, a, sizeof(a));
-        for (int i = 0; i < 4; i++) {
-            for (int j = 0; j < 4; j++) {
-                a[i][j] = b[3 - i][j];
-            }
-        }
+        turnB();
         run();
-        std::memcpy(b, a, sizeof(a));
-        for (int i = 0; i < 4; i++) {
-            for (int j = 0; j < 4; j++) {
-                a[i][j] = b[3 - i][j];
-            }
-        }
+        turnB();
     }
     if (c == 'a') {
-        std::memcpy(b, a, sizeof(a));
-        for (int i = 0; i < 4; i++) {
-            for (int j = 0; j < 4; j++) {
-                a[i][j] = b[3 - j][i];
-            }
-        }
+        turnR();
         run();
-        std::memcpy(b, a, sizeof(a));
-        for (int i = 0; i < 4; i++) {
-            for (int j = 0; j < 4; j++) {
-                a[i][j] = b[j][3 - i];
-            }
-        }
+        turnL();
     }
     if (c == 'd') {
-        std::memcpy(b, a, sizeof(a));
-        for (int i = 0; i < 4; i++) {
-            for (int j = 0; j < 4; j++) {
-                a[i][j] = b[j][3 - i];
-            }
-        }
+        turnL();
         run();
-        std::memcpy(b, a, sizeof(a));
-        for (int i = 0; i < 4; i++) {
-            for (int j = 0; j < 4; j++) {
-                a[i][j] = b[3 - j][i];
-            }
-        }
+        turnR();
     }
 
     if (std::memcmp(old, a, sizeof(a)) != 0) {
@@ -533,22 +620,18 @@ void calc() {
         saveHistory();
     }
 
-    if (c == 'z' && hispos > 1 && !overflg) {
-        hispos--;
-        for (int i = 0; i < 4; i++) {
-            for (int j = 0; j < 4; j++) {
-                a[i][j] = history[hispos][i][j];
-            }
-        }
+    if (c == 'z' && history.size() > 1 && !overflg) {
+        history.pop_back();
+        applyBoard(history.back());
     }
 }
 
 void display() {
     for (int i = 0; i < 4; i++) {
         for (int j = 0; j < 4; j++) {
+            platform::gotoxy(i * 2 + 3, j * 5 + 3);
+            std::cout << "    ";
             if (lst[i][j] != a[i][j]) {
-                platform::gotoxy(i * 2 + 3, j * 5 + 3);
-                std::cout << "    ";
                 lst[i][j] = a[i][j];
             }
             platform::gotoxy(i * 2 + 3, j * 5 + 3);
@@ -560,7 +643,7 @@ void display() {
     platform::gotoxy(0, 0);
     if (score > maxscore) {
         maxscore = score;
-        save(maxscore);
+        saveScore(maxscore);
     }
     std::cout << "maxscore: " << maxscore << "\nscore: " << score << std::flush;
 }
@@ -600,7 +683,8 @@ std::pair<std::string, double> findMaxScore(const std::string& dir = "scores") {
     for (std::size_t index = 0; index < files.size(); ++index) {
         const std::string& fname = files[index];
         if (fname.size() <= suffix.size() ||
-            fname.compare(fname.size() - suffix.size(), suffix.size(), suffix) != 0) {
+            fname.compare(fname.size() - suffix.size(), suffix.size(),
+                          suffix) != 0) {
             continue;
         }
 
@@ -622,10 +706,34 @@ std::pair<std::string, double> findMaxScore(const std::string& dir = "scores") {
     return std::make_pair(bestName, maxVal);
 }
 
+bool archiveHistory() {
+    if (!platform::fileExists(historyPath)) return false;
+
+    if (!platform::createDirectory("records")) return false;
+    const std::string userRecordDir = platform::joinPath("records", name);
+    if (!platform::createDirectory(userRecordDir)) return false;
+
+    std::string timestamp = current_datetime();
+    if (timestamp.empty()) timestamp = "unknown";
+
+    std::string recordName = timestamp + ".record";
+    std::string recordPath = platform::joinPath(userRecordDir, recordName);
+    int suffix = 1;
+    while (platform::fileExists(recordPath)) {
+        recordName = timestamp + "_" + std::to_string(suffix) + ".record";
+        recordPath = platform::joinPath(userRecordDir, recordName);
+        suffix++;
+    }
+
+    return std::rename(historyPath.c_str(), recordPath.c_str()) == 0;
+}
+
 void over() {
+    saveScore(maxscore);
+    archiveHistory();
+
     platform::gotoxy(10, 10);
     std::cout << "Game Over";
-    save(maxscore);
 
     const std::pair<std::string, double> res = findMaxScore();
     platform::gotoxy(11, 0);
@@ -642,6 +750,11 @@ bool init() {
         std::cout << "Failed to create the 'scores' directory." << std::flush;
         return false;
     }
+    if (!platform::createDirectory("histories")) {
+        std::cout << "Failed to create the 'histories' directory."
+                  << std::flush;
+        return false;
+    }
 
     if (!readUsername()) {
         if (!platform::interrupted()) {
@@ -650,11 +763,15 @@ bool init() {
         return false;
     }
 
-    name = platform::joinPath("scores", name + ".score");
-    maxscore = load();
+    scorePath = platform::joinPath("scores", name + ".score");
+    historyPath = platform::joinPath("histories", name + ".history");
 
-    span();
-    saveHistory();
+    maxscore = loadScore();
+    if (!loadHistory()) {
+        span();
+        saveHistory();
+    }
+
     platform::clearScreen();
     return true;
 }
