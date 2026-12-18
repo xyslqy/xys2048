@@ -1,5 +1,7 @@
 // 2048 for Windows and Linux, C++14.
 //
+// Controls: w/a/s/d move, z undo, Ctrl+C exit.
+//
 // Linux / MinGW:
 //   g++ -std=c++14 -O2 -Wall -Wextra main.cpp -o 2048
 // MSVC:
@@ -9,20 +11,21 @@
 #include <array>
 #include <cassert>
 #include <cerrno>
+#include <csignal>
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
 #include <fstream>
 #include <iostream>
+#include <istream>
 #include <limits>
+#include <ostream>
 #include <random>
 #include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
-
-#include <csignal>
 
 #if defined(_WIN32)
 #  ifndef NOMINMAX
@@ -46,6 +49,7 @@
 #  include <unistd.h>
 #endif
 
+// Platform-specific terminal, input, and filesystem helpers.
 namespace platform {
 
 volatile std::sig_atomic_t g_interrupted = 0;
@@ -383,44 +387,259 @@ std::vector<std::string> listFiles(const std::string& dir) {
 
 } // namespace platform
 
-int a[5][5], b[5][5], lst[5][5], old[5][5];
-bool overflg = false;
+namespace {
 
-using Board = std::array<std::array<int, 4>, 4>;
+constexpr int kBoardSize = 4;
+constexpr int kConsoleWidth = 24;
+constexpr int kConsoleHeight = 12;
+constexpr int kStatusWidth = kConsoleWidth - 1;
+constexpr int kBoardTop = 3;
+constexpr int kBoardLeft = 3;
+constexpr int kRowSpacing = 2;
+constexpr int kColumnSpacing = 5;
+constexpr int kTileWidth = 4;
+constexpr int kGameOverRow = 10;
+constexpr int kBestScoreRow = 11;
+constexpr int kTickMs = 10;
+
+using Board = std::array<std::array<int, kBoardSize>, kBoardSize>;
 
 struct HistoryEntry {
     Board board;
     int score;
 };
 
+enum class Direction { Up, Down, Left, Right };
+
+struct Cell {
+    int row;
+    int col;
+};
+
 const char kHistoryMagic[] = "HISTORY_V2";
+const char kHistoryMagicV3[] = "HISTORY_V3";
+const char kScoreDirectory[] = "scores";
+const char kHistoryDirectory[] = "histories";
+const char kRecordDirectory[] = "records";
+const char kRecordSuffix[] = ".record";
+constexpr std::size_t kRecordsPerPage = 8;
+const std::vector<int> kNewTileValues{2, 2, 2, 2, 2, 2, 2, 2, 2, 4};
 
+Board board{};
+int score = 0;
+int maxScore = 0;
+int showPosition = 0;
+std::string username;
+std::string scorePath;
+std::string historyPath;
+// Every saved state, from the initial board to the current move.
 std::vector<HistoryEntry> history;
+bool historyAppendable = false;
+bool historySaveFailed = false;
+bool maxScoreSaveFailed = false;
 
-int score = 0, maxscore = 0;
-std::string name, scorePath, historyPath;
-
-Board currentBoard() {
-    Board board;
-    for (int i = 0; i < 4; i++) {
-        for (int j = 0; j < 4; j++) {
-            board[i][j] = a[i][j];
-        }
-    }
-    return board;
+template <typename T>
+const T& randomElement(const std::vector<T>& values) {
+    assert(!values.empty());
+    static thread_local std::mt19937 gen{std::random_device{}()};
+    std::uniform_int_distribution<std::size_t> distribution(0,
+                                                            values.size() - 1);
+    return values[distribution(gen)];
 }
 
-void applyBoard(const Board& board) {
-    for (int i = 0; i < 4; i++) {
-        for (int j = 0; j < 4; j++) {
-            a[i][j] = board[i][j];
+std::string currentDateTime() {
+    const std::time_t now = std::time(nullptr);
+    const std::tm* local = std::localtime(&now);
+    if (local == nullptr) return "unknown";
+
+    char buffer[32];
+    if (std::strftime(buffer, sizeof(buffer), "%Y-%m-%d_%H-%M-%S", local) ==
+        0) {
+        return "unknown";
+    }
+    return std::string(buffer);
+}
+
+// Persistence
+
+bool readBoard(std::istream& in, Board& target) {
+    for (int row = 0; row < kBoardSize; ++row) {
+        for (int col = 0; col < kBoardSize; ++col) {
+            if (!(in >> target[row][col])) return false;
         }
+    }
+    return true;
+}
+
+void writeBoard(std::ostream& out, const Board& source) {
+    for (int row = 0; row < kBoardSize; ++row) {
+        for (int col = 0; col < kBoardSize; ++col) {
+            out << source[row][col] << ' ';
+        }
+        out << '\n';
     }
 }
 
-void applyHistoryEntry(const HistoryEntry& entry) {
-    applyBoard(entry.board);
-    score = entry.score;
+bool parseCount(const std::string& text, std::size_t& count) {
+    std::istringstream in(text);
+    if (!(in >> count) || count == 0) return false;
+    char extra = 0;
+    return !(in >> extra);
+}
+
+bool readHistoryEntries(std::istream& in, const std::string& header,
+                        std::vector<HistoryEntry>& loaded) {
+    if (header == kHistoryMagic) {
+        std::size_t count = 0;
+        if (!(in >> count) || count == 0) return false;
+
+        for (std::size_t index = 0; index < count; ++index) {
+            HistoryEntry entry;
+            if (!readBoard(in, entry.board)) return false;
+            if (!(in >> entry.score)) return false;
+            loaded.push_back(entry);
+        }
+        return true;
+    }
+
+    if (header == kHistoryMagicV3) {
+        while (true) {
+            int first = 0;
+            if (!(in >> first)) {
+                if (in.eof()) break;
+                return false;
+            }
+
+            HistoryEntry entry{};
+            entry.board[0][0] = first;
+            bool ok = true;
+            for (int row = 0; row < kBoardSize && ok; ++row) {
+                for (int col = 0; col < kBoardSize; ++col) {
+                    if (row == 0 && col == 0) continue;
+                    if (!(in >> entry.board[row][col])) {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if (!ok || !(in >> entry.score)) return false;
+            loaded.push_back(entry);
+        }
+        return !loaded.empty();
+    }
+
+    // Legacy unversioned format: count, boards..., final score.
+    std::size_t count = 0;
+    if (!parseCount(header, count)) return false;
+
+    std::vector<Board> boards;
+    for (std::size_t index = 0; index < count; ++index) {
+        Board savedBoard;
+        if (!readBoard(in, savedBoard)) return false;
+        boards.push_back(savedBoard);
+    }
+
+    int finalScore = 0;
+    if (!(in >> finalScore)) return false;
+
+    for (std::size_t index = 0; index < boards.size(); ++index) {
+        HistoryEntry entry;
+        entry.board = boards[index];
+        entry.score = finalScore;
+        loaded.push_back(entry);
+    }
+    return true;
+}
+
+bool loadHistory(const std::string& path = historyPath) {
+    if (!platform::fileExists(path)) return false;
+
+    std::ifstream in(path.c_str());
+    if (!in) return false;
+
+    std::string header;
+    if (!(in >> header)) return false;
+
+    std::vector<HistoryEntry> loaded;
+    if (!readHistoryEntries(in, header, loaded)) return false;
+
+    history.swap(loaded);
+    board = history.back().board;
+    score = history.back().score;
+    historyAppendable = (header == kHistoryMagicV3);
+    return true;
+}
+
+void writeEntry(std::ostream& out, const HistoryEntry& entry) {
+    writeBoard(out, entry.board);
+    out << entry.score << '\n';
+    out << '\n';
+}
+
+bool writeHistory() {
+    std::ofstream out(historyPath.c_str());
+    if (!out) return false;
+    out << kHistoryMagicV3 << '\n';
+    for (const HistoryEntry& entry : history) {
+        writeEntry(out, entry);
+    }
+    out.flush();
+    return out.good();
+}
+
+bool appendHistoryEntry() {
+    std::ofstream out(historyPath.c_str(), std::ios::app);
+    if (!out) return false;
+    writeEntry(out, history.back());
+    out.flush();
+    return out.good();
+}
+
+bool saveHistory() {
+    history.push_back(HistoryEntry{board, score});
+    bool ok = false;
+    if (historyAppendable && platform::fileExists(historyPath)) {
+        ok = appendHistoryEntry();
+    } else {
+        ok = writeHistory();
+        if (ok) historyAppendable = true;
+    }
+    if (!ok) historyAppendable = false;
+    return ok;
+}
+
+int loadMaxScore() {
+    std::ifstream in(scorePath.c_str());
+    int value = 0;
+    if (in) in >> value;
+    return value;
+}
+
+bool saveMaxScore(int value) {
+    std::ofstream out(scorePath.c_str());
+    if (!out) return false;
+    out << value;
+    out.flush();
+    return out.good();
+}
+
+bool ensureDirectory(const std::string& path) {
+    if (platform::createDirectory(path)) return true;
+
+    std::cout << "Failed to create the '" << path << "' directory."
+              << std::flush;
+    return false;
+}
+
+bool isValidUsername(const std::string& name) {
+    if (name.empty()) return false;
+    for (char ch : name) {
+        const bool letter = (ch >= 'a' && ch <= 'z') ||
+                            (ch >= 'A' && ch <= 'Z');
+        const bool digit = ch >= '0' && ch <= '9';
+        if (!letter && !digit && ch != '_' && ch != '-') return false;
+    }
+    return true;
 }
 
 bool readUsername() {
@@ -433,383 +652,349 @@ bool readUsername() {
         if (first == std::string::npos) continue;
 
         const std::size_t last = line.find_first_of(" \t\r\n", first);
-        name = line.substr(first, last == std::string::npos ? std::string::npos
-                                                            : last - first);
+        const std::string name =
+            line.substr(first, last == std::string::npos ? std::string::npos
+                                                         : last - first);
+        if (!isValidUsername(name)) {
+            std::cout << "Invalid username.\nUse A-Z a-z 0-9 _ -\n"
+                      << std::flush;
+            continue;
+        }
+        username = name;
         return true;
     }
     return false;
 }
 
-const char* current_datetime() {
-    static thread_local char buf[64];
-    std::time_t now = std::time(nullptr);
-    std::tm* lt = std::localtime(&now);
-    if (!lt) {
-        buf[0] = '\0';
-        return buf;
-    }
-    if (std::strftime(buf, sizeof buf, "%Y-%m-%d_%H-%M-%S", lt) == 0) {
-        buf[0] = '\0';
-    }
-    return buf;
-}
-
-int loadScore() {
-    std::ifstream f(scorePath.c_str());
-    int v = 0;
-    if (f) f >> v;
-    return v;
-}
-
-void saveScore(int v) {
-    std::ofstream f(scorePath.c_str());
-    if (f) f << v;
-}
-
-char c = 0;
-bool hasinput = false;
-
-void input() {
-    if (!platform::keyAvailable()) return;
-
-    const int key = platform::readKey();
-    if (key < 0) return;
-
-    const char keyChar = static_cast<char>(key);
-    if (keyChar == 'w' || keyChar == 'a' || keyChar == 's' || keyChar == 'd' ||
-        keyChar == 'z') {
-        c = keyChar;
-        hasinput = true;
-    }
-}
-
-void run() {
-    for (int j = 0; j < 4; j++) {
-        for (int i = 0; i < 4; i++) {
-            for (int k = i + 1; k < 4; k++) {
-                if (a[i][j] == a[k][j]) {
-                    a[k][j] = 0;
-                    score += a[i][j];
-                    a[i][j] *= 2;
-                    break;
-                }
-                if (a[k][j]) break;
-            }
-            for (int k = i - 1; k >= 0; k--) {
-                if (a[k][j] == 0) {
-                    a[k][j] = a[k + 1][j];
-                    a[k + 1][j] = 0;
-                } else {
-                    break;
-                }
-            }
-        }
-    }
-}
-
-template <typename T>
-const T& randomElement(const std::vector<T>& v) {
-    assert(!v.empty());
-    static thread_local std::mt19937 gen{std::random_device{}()};
-    std::uniform_int_distribution<std::size_t> dist(0, v.size() - 1);
-    return v[dist(gen)];
-}
-
-std::vector<int> nw{2, 2, 2, 2, 2, 2, 2, 2, 2, 4};
-
-void span() {
-    std::vector<std::pair<int, int>> vec;
-    for (int i = 0; i < 4; i++) {
-        for (int j = 0; j < 4; j++) {
-            if (a[i][j] == 0) vec.push_back(std::make_pair(i, j));
-        }
-    }
-    if (vec.empty()) return;
-
-    const std::pair<int, int> pos = randomElement(vec);
-    a[pos.first][pos.second] = randomElement(nw);
-}
-
-void saveHistory() {
-    HistoryEntry entry;
-    entry.board = currentBoard();
-    entry.score = score;
-    history.push_back(entry);
-
-    std::ofstream historyFile(historyPath.c_str());
-    if (!historyFile) return;
-    historyFile << kHistoryMagic << '\n';
-    historyFile << history.size() << '\n';
-    for (std::size_t k = 0; k < history.size(); k++) {
-        for (int i = 0; i < 4; i++) {
-            for (int j = 0; j < 4; j++) {
-                historyFile << history[k].board[i][j] << ' ';
-            }
-            historyFile << '\n';
-        }
-        historyFile << history[k].score << '\n';
-        historyFile << '\n';
-    }
-}
-
-bool loadHistory() {
-    if (!platform::fileExists(historyPath)) return false;
-
-    std::ifstream historyFile(historyPath.c_str());
-    if (!historyFile) return false;
-
-    std::string header;
-    if (!(historyFile >> header)) return false;
-
-    if (header == kHistoryMagic) {
-        std::size_t loadedCount = 0;
-        if (!(historyFile >> loadedCount)) return false;
-        if (loadedCount == 0) return false;
-
-        std::vector<HistoryEntry> loaded;
-        for (std::size_t k = 0; k < loadedCount; k++) {
-            HistoryEntry entry;
-            for (int i = 0; i < 4; i++) {
-                for (int j = 0; j < 4; j++) {
-                    if (!(historyFile >> entry.board[i][j])) return false;
-                }
-            }
-            if (!(historyFile >> entry.score)) return false;
-            loaded.push_back(entry);
-        }
-
-        history.swap(loaded);
-        applyHistoryEntry(history.back());
-        return true;
-    }
-
-    // Old unversioned format: count, boards..., final score.
-    std::istringstream countStream(header);
-    std::size_t loadedCount = 0;
-    if (!(countStream >> loadedCount)) return false;
-    if (loadedCount == 0) return false;
-    char extra = 0;
-    if (countStream >> extra) return false;
-
-    std::vector<Board> boards;
-    for (std::size_t k = 0; k < loadedCount; k++) {
-        Board board;
-        for (int i = 0; i < 4; i++) {
-            for (int j = 0; j < 4; j++) {
-                if (!(historyFile >> board[i][j])) return false;
-            }
-        }
-        boards.push_back(board);
-    }
-
-    int loadedScore = 0;
-    if (!(historyFile >> loadedScore)) return false;
-
-    std::vector<HistoryEntry> loaded;
-    for (std::size_t k = 0; k < boards.size(); k++) {
-        HistoryEntry entry;
-        entry.board = boards[k];
-        entry.score = loadedScore;
-        loaded.push_back(entry);
-    }
-
-    history.swap(loaded);
-    applyHistoryEntry(history.back());
-    return true;
-}
-
-void turnB() {
-    std::memcpy(b, a, sizeof(a));
-    for (int i = 0; i < 4; i++) {
-        for (int j = 0; j < 4; j++) {
-            a[i][j] = b[3 - i][j];
-        }
-    }
-}
-
-void turnR() {
-    std::memcpy(b, a, sizeof(a));
-    for (int i = 0; i < 4; i++) {
-        for (int j = 0; j < 4; j++) {
-            a[i][j] = b[3 - j][i];
-        }
-    }
-}
-
-void turnL() {
-    std::memcpy(b, a, sizeof(a));
-    for (int i = 0; i < 4; i++) {
-        for (int j = 0; j < 4; j++) {
-            a[i][j] = b[j][3 - i];
-        }
-    }
-}
-
-void calc() {
-    if (!hasinput) return;
-    hasinput = false;
-
-    std::memcpy(old, a, sizeof(a));
-    if (c == 'w') {
-        run();
-    }
-    if (c == 's') {
-        turnB();
-        run();
-        turnB();
-    }
-    if (c == 'a') {
-        turnR();
-        run();
-        turnL();
-    }
-    if (c == 'd') {
-        turnL();
-        run();
-        turnR();
-    }
-
-    if (std::memcmp(old, a, sizeof(a)) != 0) {
-        span();
-        saveHistory();
-    }
-
-    if (c == 'z' && history.size() > 1 && !overflg) {
-        history.pop_back();
-        applyHistoryEntry(history.back());
-    }
-}
-
-void display() {
-    for (int i = 0; i < 4; i++) {
-        for (int j = 0; j < 4; j++) {
-            platform::gotoxy(i * 2 + 3, j * 5 + 3);
-            std::cout << "    ";
-            if (lst[i][j] != a[i][j]) {
-                lst[i][j] = a[i][j];
-            }
-            platform::gotoxy(i * 2 + 3, j * 5 + 3);
-            if (a[i][j] != 0) std::cout << a[i][j];
-            if (a[i][j] == 0) std::cout << "    ";
-        }
-    }
-
-    platform::gotoxy(0, 0);
-    if (score > maxscore) {
-        maxscore = score;
-        saveScore(maxscore);
-    }
-    std::cout << "maxscore: " << maxscore << "\nscore: " << score << std::flush;
-}
-
-bool inmap(int x, int y) {
-    if (x > 3 || x < 0 || y > 3 || y < 0) return false;
-    return true;
-}
-
-int dx[] = {0, 0, 1, -1};
-int dy[] = {-1, 1, 0, 0};
-
-bool isover() {
-    for (int i = 0; i < 4; i++) {
-        for (int j = 0; j < 4; j++) {
-            if (a[i][j] == 0) return false;
-            for (int k = 0; k < 4; k++) {
-                const int nx = i + dx[k];
-                const int ny = j + dy[k];
-                if (inmap(nx, ny)) {
-                    if (a[nx][ny] == a[i][j]) return false;
-                }
-            }
-        }
-    }
-    overflg = true;
-    return true;
-}
-
-std::pair<std::string, double> findMaxScore(const std::string& dir = "scores") {
+std::pair<std::string, int> findBestScore() {
     const std::string suffix = ".score";
-    double maxVal = -std::numeric_limits<double>::infinity();
+    int bestScore = std::numeric_limits<int>::lowest();
     std::string bestName;
     bool found = false;
 
-    const std::vector<std::string> files = platform::listFiles(dir);
-    for (std::size_t index = 0; index < files.size(); ++index) {
-        const std::string& fname = files[index];
-        if (fname.size() <= suffix.size() ||
-            fname.compare(fname.size() - suffix.size(), suffix.size(),
-                          suffix) != 0) {
+    const std::vector<std::string> files = platform::listFiles(kScoreDirectory);
+    for (const std::string& fileName : files) {
+        if (fileName.size() <= suffix.size() ||
+            fileName.compare(fileName.size() - suffix.size(), suffix.size(),
+                             suffix) != 0) {
             continue;
         }
 
-        const std::string fullPath = platform::joinPath(dir, fname);
+        const std::string fullPath =
+            platform::joinPath(kScoreDirectory, fileName);
         std::ifstream in(fullPath.c_str());
         if (!in) continue;
 
-        double val = 0.0;
-        if (!(in >> val)) continue;
+        int value = 0;
+        if (!(in >> value)) continue;
 
-        if (!found || val > maxVal) {
-            maxVal = val;
-            bestName = fname.substr(0, fname.size() - suffix.size());
+        if (!found || value > bestScore) {
             found = true;
+            bestScore = value;
+            bestName = fileName.substr(0, fileName.size() - suffix.size());
         }
     }
 
-    if (!found) return std::make_pair(std::string(), maxVal);
-    return std::make_pair(bestName, maxVal);
+    if (!found) return std::make_pair(std::string(), bestScore);
+    return std::make_pair(bestName, bestScore);
 }
 
 bool archiveHistory() {
     if (!platform::fileExists(historyPath)) return false;
+    if (!platform::createDirectory(kRecordDirectory)) return false;
 
-    if (!platform::createDirectory("records")) return false;
-    const std::string userRecordDir = platform::joinPath("records", name);
-    if (!platform::createDirectory(userRecordDir)) return false;
+    const std::string recordDirectory =
+        platform::joinPath(kRecordDirectory, username);
+    if (!platform::createDirectory(recordDirectory)) return false;
 
-    std::string timestamp = current_datetime();
-    if (timestamp.empty()) timestamp = "unknown";
-
+    const std::string timestamp = currentDateTime();
     std::string recordName = timestamp + ".record";
-    std::string recordPath = platform::joinPath(userRecordDir, recordName);
+    std::string recordPath = platform::joinPath(recordDirectory, recordName);
+
     int suffix = 1;
     while (platform::fileExists(recordPath)) {
         recordName = timestamp + "_" + std::to_string(suffix) + ".record";
-        recordPath = platform::joinPath(userRecordDir, recordName);
-        suffix++;
+        recordPath = platform::joinPath(recordDirectory, recordName);
+        ++suffix;
     }
 
     return std::rename(historyPath.c_str(), recordPath.c_str()) == 0;
 }
 
-void over() {
-    saveScore(maxscore);
-    archiveHistory();
+// Game mechanics
 
-    platform::gotoxy(10, 10);
-    std::cout << "Game Over";
+void spawnTile() {
+    std::vector<std::pair<int, int>> emptyCells;
+    emptyCells.reserve(kBoardSize * kBoardSize);
+    for (int row = 0; row < kBoardSize; ++row) {
+        for (int col = 0; col < kBoardSize; ++col) {
+            if (board[row][col] == 0) {
+                emptyCells.push_back(std::make_pair(row, col));
+            }
+        }
+    }
+    if (emptyCells.empty()) return;
 
-    const std::pair<std::string, double> res = findMaxScore();
-    platform::gotoxy(11, 0);
-    std::cout << res.first << ' ' << res.second << std::flush;
+    const std::pair<int, int> position = randomElement(emptyCells);
+    board[position.first][position.second] = randomElement(kNewTileValues);
 }
 
-bool init() {
-    platform::setConsoleSize(24, 12);
-    platform::setConsoleFont(24);
-    platform::clearScreen();
-    platform::setCursorVisible(false);
+Cell cellFor(Direction direction, int lineIndex, int position) {
+    switch (direction) {
+    case Direction::Up:
+        return Cell{position, lineIndex};
+    case Direction::Down:
+        return Cell{kBoardSize - 1 - position, lineIndex};
+    case Direction::Left:
+        return Cell{lineIndex, position};
+    case Direction::Right:
+        return Cell{lineIndex, kBoardSize - 1 - position};
+    }
+    return Cell{0, 0};
+}
 
-    if (!platform::createDirectory("scores")) {
-        std::cout << "Failed to create the 'scores' directory." << std::flush;
+int slideLine(std::array<int, kBoardSize>& line) {
+    std::array<int, kBoardSize> compact{};
+    int count = 0;
+    for (int value : line) {
+        if (value != 0) compact[count++] = value;
+    }
+
+    std::array<int, kBoardSize> merged{};
+    int writeIndex = 0;
+    int gained = 0;
+    for (int readIndex = 0; readIndex < count;) {
+        if (readIndex + 1 < count &&
+            compact[readIndex] == compact[readIndex + 1]) {
+            const int value = compact[readIndex] * 2;
+            merged[writeIndex++] = value;
+            gained += value;
+            readIndex += 2;
+        } else {
+            merged[writeIndex++] = compact[readIndex];
+            ++readIndex;
+        }
+    }
+    line = merged;
+    return gained;
+}
+
+void moveBoard(Direction direction) {
+    for (int lineIndex = 0; lineIndex < kBoardSize; ++lineIndex) {
+        std::array<int, kBoardSize> line{};
+        for (int position = 0; position < kBoardSize; ++position) {
+            const Cell cell = cellFor(direction, lineIndex, position);
+            line[position] = board[cell.row][cell.col];
+        }
+
+        score += slideLine(line);
+
+        for (int position = 0; position < kBoardSize; ++position) {
+            const Cell cell = cellFor(direction, lineIndex, position);
+            board[cell.row][cell.col] = line[position];
+        }
+    }
+}
+
+bool undoMove() {
+    if (history.size() <= 1) return true;
+
+    history.pop_back();
+    const HistoryEntry& previous = history.back();
+    board = previous.board;
+    score = previous.score;
+    const bool ok = writeHistory();
+    historyAppendable = ok;
+    return ok;
+}
+
+bool directionFromKey(char key, Direction& direction) {
+    switch (key) {
+    case 'w':
+        direction = Direction::Up;
+        return true;
+    case 's':
+        direction = Direction::Down;
+        return true;
+    case 'a':
+        direction = Direction::Left;
+        return true;
+    case 'd':
+        direction = Direction::Right;
+        return true;
+    default:
         return false;
     }
-    if (!platform::createDirectory("histories")) {
-        std::cout << "Failed to create the 'histories' directory."
-                  << std::flush;
-        return false;
+}
+
+void handleKey(char key) {
+    if (key == 'z') {
+        historySaveFailed = !undoMove();
+        return;
     }
 
+    Direction direction = Direction::Up;
+    if (!directionFromKey(key, direction)) return;
+
+    const Board previous = board;
+    moveBoard(direction);
+    if (board == previous) return;
+
+    spawnTile();
+    historySaveFailed = !saveHistory();
+}
+
+void handleKeyRecord(char key) {
+    if (key == 'a') {
+        showPosition = std::max(0, showPosition - 1);
+    } else if (key == 'd') {
+        showPosition = std::min((int)history.size() - 1, showPosition + 1);
+    }
+}
+
+char pollGameKey() {
+    if (!platform::keyAvailable()) return '\0';
+
+    const int key = platform::readKey();
+    if (key < 0) return '\0';
+
+    const char ch = static_cast<char>(key);
+    if (ch == 'w' || ch == 'a' || ch == 's' || ch == 'd' || ch == 'z') {
+        return ch;
+    }
+    return '\0';
+}
+
+char pollRecordKey() {
+    if (!platform::keyAvailable()) return '\0';
+
+    const int key = platform::readKey();
+    if (key < 0) return '\0';
+
+    const char ch = static_cast<char>(key);
+    if (ch == 'q' || ch == 'a' || ch == 'd') {
+        return ch;
+    }
+    return '\0';
+}
+
+bool isGameOver() {
+    for (int row = 0; row < kBoardSize; ++row) {
+        for (int col = 0; col < kBoardSize; ++col) {
+            if (board[row][col] == 0) return false;
+            if (col + 1 < kBoardSize &&
+                board[row][col] == board[row][col + 1]) {
+                return false;
+            }
+            if (row + 1 < kBoardSize &&
+                board[row][col] == board[row + 1][col]) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+// Display
+
+void writePadded(const std::string& text, std::size_t width) {
+    std::cout << text;
+    for (std::size_t index = text.size(); index < width; ++index) {
+        std::cout << ' ';
+    }
+}
+
+void writeTile(int value) {
+    if (value == 0) {
+        writePadded("", kTileWidth);
+        return;
+    }
+    writePadded(std::to_string(value), kTileWidth);
+}
+
+void display() {
+    for (int row = 0; row < kBoardSize; ++row) {
+        for (int col = 0; col < kBoardSize; ++col) {
+            platform::gotoxy(kBoardTop + row * kRowSpacing,
+                             kBoardLeft + col * kColumnSpacing);
+            writeTile(board[row][col]);
+        }
+    }
+
+    platform::gotoxy(0, 0);
+    if (score > maxScore) {
+        maxScore = score;
+        maxScoreSaveFailed = !saveMaxScore(maxScore);
+    }
+    writePadded("maxscore: " + std::to_string(maxScore), kStatusWidth);
+    std::cout << '\n';
+    writePadded("score: " + std::to_string(score), kStatusWidth);
+
+    std::string notice;
+    if (historySaveFailed) {
+        notice = "Save history failed.";
+    } else if (maxScoreSaveFailed) {
+        notice = "Save score failed.";
+    }
+    platform::gotoxy(2, 0);
+    writePadded(notice, kStatusWidth);
+    std::cout << std::flush;
+}
+
+void displayRecord() {
+    for (int row = 0; row < kBoardSize; ++row) {
+        for (int col = 0; col < kBoardSize; ++col) {
+            platform::gotoxy(kBoardTop + row * kRowSpacing,
+                             kBoardLeft + col * kColumnSpacing);
+            writeTile(history[showPosition].board[row][col]);
+        }
+    }
+    platform::gotoxy(0, 0);
+    writePadded("score: " + std::to_string(history[showPosition].score),
+                kStatusWidth);
+    platform::gotoxy(1, 0);
+    writePadded("steps: " + std::to_string(showPosition + 1) + "/" +
+                    std::to_string(history.size()),
+                kStatusWidth);
+
+    platform::gotoxy(kConsoleHeight - 2, 0);
+    writePadded("a:previous d:next", kStatusWidth);
+    platform::gotoxy(kConsoleHeight - 1, 0);
+    writePadded("q:quit", kStatusWidth);
+    std::cout << std::flush;
+}
+
+// Game over and initialization
+
+void showGameOver() {
+    maxScoreSaveFailed = !saveMaxScore(maxScore);
+    const bool archived = archiveHistory();
+
+    platform::gotoxy(kGameOverRow, 0);
+    writePadded("Game Over  Enter:menu", kStatusWidth);
+
+    const std::pair<std::string, int> best = findBestScore();
+    std::string bestLine;
+    if (!best.first.empty()) {
+        bestLine = best.first + ' ' + std::to_string(best.second);
+    }
+    platform::gotoxy(kBestScoreRow, 0);
+    writePadded(bestLine.substr(0, kStatusWidth), kStatusWidth);
+
+    std::string notice;
+    if (!archived) {
+        notice = "Archive failed.";
+    } else if (historySaveFailed) {
+        notice = "Save history failed.";
+    } else if (maxScoreSaveFailed) {
+        notice = "Save score failed.";
+    }
+    platform::gotoxy(2, 0);
+    writePadded(notice, kStatusWidth);
+    std::cout << std::flush;
+}
+
+bool initializeUserInformation() {
     if (!readUsername()) {
         if (!platform::interrupted()) {
             std::cout << "Failed to read username.\n" << std::flush;
@@ -817,17 +1002,242 @@ bool init() {
         return false;
     }
 
-    scorePath = platform::joinPath("scores", name + ".score");
-    historyPath = platform::joinPath("histories", name + ".history");
+    scorePath = platform::joinPath(kScoreDirectory, username + ".score");
+    historyPath = platform::joinPath(kHistoryDirectory, username + ".history");
 
-    maxscore = loadScore();
+    return true;
+}
+
+bool initializeWindow() {
+    platform::setConsoleSize(kConsoleWidth, kConsoleHeight);
+    platform::setConsoleFont(24);
+    platform::clearScreen();
+
+    if (!ensureDirectory(kScoreDirectory) ||
+        !ensureDirectory(kHistoryDirectory)) {
+        return false;
+    }
+
+    return true;
+}
+
+bool initializeGame() {
+    maxScore = loadMaxScore();
+    historySaveFailed = false;
+    maxScoreSaveFailed = false;
     if (!loadHistory()) {
-        span();
-        saveHistory();
+        history.clear();
+        board = Board{};
+        score = 0;
+        historyAppendable = false;
+        spawnTile();
+        spawnTile();
+        historySaveFailed = !saveHistory();
     }
 
     platform::clearScreen();
     return true;
+}
+
+void drawRecordMenu(const std::vector<std::string>& records,
+                    std::size_t selected, const std::string& message) {
+    const std::size_t pageCount =
+        (records.size() + kRecordsPerPage - 1) / kRecordsPerPage;
+    const std::size_t page = selected / kRecordsPerPage;
+    const std::string suffix = kRecordSuffix;
+
+    platform::clearScreen();
+
+    platform::gotoxy(0, 0);
+    const std::string header = "Select record " + std::to_string(page + 1) +
+                               '/' + std::to_string(pageCount);
+    writePadded(header, kStatusWidth);
+
+    for (std::size_t row = 0; row < kRecordsPerPage; ++row) {
+        platform::gotoxy(1 + static_cast<int>(row), 0);
+        const std::size_t index = page * kRecordsPerPage + row;
+        std::string line;
+        if (index < records.size()) {
+            const std::string& fileName = records[index];
+            const std::string stem =
+                fileName.substr(0, fileName.size() - suffix.size());
+            line = (index == selected ? "> " : "  ") + stem;
+        }
+        writePadded(line.substr(0, kStatusWidth), kStatusWidth);
+    }
+
+    platform::gotoxy(1 + static_cast<int>(kRecordsPerPage), 0);
+    writePadded("w/s:select a/d:page", kStatusWidth);
+    platform::gotoxy(2 + static_cast<int>(kRecordsPerPage), 0);
+    writePadded("enter:load q:back", kStatusWidth);
+    platform::gotoxy(3 + static_cast<int>(kRecordsPerPage), 0);
+    writePadded(message.substr(0, kStatusWidth), kStatusWidth);
+    std::cout << std::flush;
+}
+
+bool initializeRecord() {
+    const std::string recordDirectory =
+        platform::joinPath(kRecordDirectory, username);
+    const std::string suffix = kRecordSuffix;
+
+    const std::vector<std::string> files = platform::listFiles(recordDirectory);
+    std::vector<std::string> records;
+    for (const std::string& fileName : files) {
+        if (fileName.size() <= suffix.size() ||
+            fileName.compare(fileName.size() - suffix.size(), suffix.size(),
+                             suffix) != 0) {
+            continue;
+        }
+        records.push_back(fileName);
+    }
+    std::sort(records.begin(), records.end());
+
+    platform::enableRawInput();
+
+    if (records.empty()) {
+        platform::clearScreen();
+        platform::setCursorVisible(true);
+        platform::gotoxy(0, 0);
+        std::cout << "No records found.\nPress Enter to return menu..."
+                  << std::flush;
+        platform::waitForEnter();
+        return false;
+    }
+
+    std::size_t selected = 0;
+    std::string message;
+    drawRecordMenu(records, selected, message);
+
+    while (!platform::interrupted() && !platform::inputClosed()) {
+        if (!platform::keyAvailable()) {
+            platform::sleepMs(kTickMs);
+            continue;
+        }
+
+        const int key = platform::readKey();
+        if (key < 0) break;
+
+        const char ch = static_cast<char>(key);
+        if (ch == 'w' || ch == 's' || ch == 'a' || ch == 'd') {
+            message.clear();
+            const std::size_t pageCount =
+                (records.size() + kRecordsPerPage - 1) / kRecordsPerPage;
+            const std::size_t page = selected / kRecordsPerPage;
+            if (ch == 'w' && selected > 0) {
+                --selected;
+            } else if (ch == 's' && selected + 1 < records.size()) {
+                ++selected;
+            } else if (ch == 'a' && page > 0) {
+                selected = (page - 1) * kRecordsPerPage;
+            } else if (ch == 'd' && page + 1 < pageCount) {
+                selected = (page + 1) * kRecordsPerPage;
+            }
+            drawRecordMenu(records, selected, message);
+        } else if (ch == '\n' || ch == '\r') {
+            const std::string recordPath =
+                platform::joinPath(recordDirectory, records[selected]);
+            std::ifstream in(recordPath.c_str());
+            std::vector<HistoryEntry> loaded;
+            std::string header;
+            if (in && (in >> header) &&
+                readHistoryEntries(in, header, loaded) && !loaded.empty()) {
+                history.swap(loaded);
+                return true;
+            }
+            message = "Failed to load record.";
+            drawRecordMenu(records, selected, message);
+        } else if (ch == 'q') {
+            return false;
+        }
+    }
+
+    return false;
+}
+
+} // namespace
+
+int gameMain() {
+    if (!initializeGame()) {
+        if (!platform::interrupted()) {
+            platform::setCursorVisible(true);
+            std::cout << "\nPress Enter to exit..." << std::flush;
+            platform::waitForEnter();
+        }
+        return platform::interrupted() ? 0 : 1;
+    }
+    if (platform::interrupted()) return 0;
+
+    platform::enableRawInput();
+
+    bool gameOver = false;
+    while (!platform::interrupted() && !platform::inputClosed()) {
+        const char key = pollGameKey();
+        if (key != '\0') handleKey(key);
+
+        display();
+
+        if (isGameOver()) {
+            showGameOver();
+            gameOver = true;
+            break;
+        }
+        platform::sleepMs(kTickMs);
+    }
+
+    if (gameOver && !platform::interrupted()) {
+        platform::setCursorVisible(true);
+        platform::waitForEnter();
+    }
+
+    return 0;
+}
+
+int watchRecord() {
+    if (!initializeRecord()) {
+        return 0;
+    }
+    if (platform::interrupted()) return 0;
+
+    platform::enableRawInput();
+    platform::clearScreen();
+
+    showPosition = 0;
+    while (!platform::interrupted() && !platform::inputClosed()) {
+        const char key = pollRecordKey();
+        if (key != '\0') handleKeyRecord(key);
+
+        displayRecord();
+
+        if (key == 'q') {
+            break;
+        }
+        platform::sleepMs(kTickMs);
+    }
+    return 0;
+}
+
+char getMenuKey() {
+    if (platform::interrupted() || platform::inputClosed()) return 0;
+    platform::enableRawInput();
+    platform::clearScreen();
+    platform::setCursorVisible(false);
+    platform::gotoxy(0, 0);
+    std::cout << "Press number key to choose mode.\n"
+              << "1.play\n"
+              << "2.watch record\n"
+              << "3.exit\n";
+    while (!platform::interrupted() && !platform::inputClosed()) {
+        if (!platform::keyAvailable()) {
+            platform::sleepMs(kTickMs);
+            continue;
+        }
+        const int key = platform::readKey();
+        const char ch = static_cast<char>(key);
+        if (ch == '1' || ch == '2' || ch=='3') {
+            return ch;
+        }
+    }
+    return 0;
 }
 
 int main() {
@@ -840,37 +1250,32 @@ int main() {
     } guard;
     (void)guard;
 
-    if (!init()) {
+    if (!initializeWindow()) {
+        return 1;
+    }
+
+    if (!initializeUserInformation()) {
         if (!platform::interrupted()) {
             platform::setCursorVisible(true);
             std::cout << "\nPress Enter to exit..." << std::flush;
             platform::waitForEnter();
         }
-        return 1;
+        return platform::interrupted() ? 0 : 1;
     }
     if (platform::interrupted()) return 0;
 
-    platform::enableRawInput();
+    platform::setCursorVisible(false);
 
-    bool gameOver = false;
-    while (!platform::interrupted() && !platform::inputClosed()) {
-        input();
-        calc();
-        display();
-
-        if (isover()) {
-            over();
-            gameOver = true;
-            break;
+    while (true) {
+        const char key = getMenuKey();
+        if (key == '1') {
+            if (gameMain()) return 1;
+        } else if (key == '2') {
+            if (watchRecord()) return 1;
+        } else if (key == '3') {
+            return 0;
+        } else {
+            return 0;
         }
-        platform::sleepMs(10);
     }
-
-    if (gameOver && !platform::interrupted()) {
-        platform::setCursorVisible(true);
-        std::cout << "\nPress Enter to exit..." << std::flush;
-        platform::waitForEnter();
-    }
-
-    return 0;
 }
