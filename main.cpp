@@ -407,6 +407,12 @@ struct HistoryEntry {
     int score;
 };
 
+struct RecordInfo {
+    std::string fileName;
+    int finalScore;
+    bool valid;
+};
+
 enum class Direction { Up, Down, Left, Right };
 
 struct Cell {
@@ -420,7 +426,7 @@ const char kScoreDirectory[] = "scores";
 const char kHistoryDirectory[] = "histories";
 const char kRecordDirectory[] = "records";
 const char kRecordSuffix[] = ".record";
-constexpr std::size_t kRecordsPerPage = 8;
+constexpr std::size_t kRecordsPerPage = 4;
 constexpr std::size_t kLeaderboardPageSize = 8;
 const std::vector<int> kNewTileValues{2, 2, 2, 2, 2, 2, 2, 2, 2, 4};
 
@@ -548,6 +554,15 @@ bool readHistoryEntries(std::istream& in, const std::string& header,
         loaded.push_back(entry);
     }
     return true;
+}
+
+bool readRecord(const std::string& path, std::vector<HistoryEntry>& loaded) {
+    std::ifstream in(path.c_str());
+    if (!in) return false;
+
+    std::string header;
+    if (!(in >> header)) return false;
+    return readHistoryEntries(in, header, loaded) && !loaded.empty();
 }
 
 bool loadHistory(const std::string& path = historyPath) {
@@ -1040,7 +1055,7 @@ bool initializeGame() {
     return true;
 }
 
-void drawRecordMenu(const std::vector<std::string>& records,
+void drawRecordMenu(const std::vector<RecordInfo>& records,
                     std::size_t selected, const std::string& message) {
     const std::size_t pageCount =
         (records.size() + kRecordsPerPage - 1) / kRecordsPerPage;
@@ -1055,23 +1070,32 @@ void drawRecordMenu(const std::vector<std::string>& records,
     writePadded(header, kStatusWidth);
 
     for (std::size_t row = 0; row < kRecordsPerPage; ++row) {
-        platform::gotoxy(1 + static_cast<int>(row), 0);
         const std::size_t index = page * kRecordsPerPage + row;
-        std::string line;
+        std::string nameLine;
+        std::string scoreLine;
         if (index < records.size()) {
-            const std::string& fileName = records[index];
-            const std::string stem =
-                fileName.substr(0, fileName.size() - suffix.size());
-            line = (index == selected ? "> " : "  ") + stem;
+            const RecordInfo& record = records[index];
+            const std::string stem = record.fileName.substr(
+                0, record.fileName.size() - suffix.size());
+            nameLine = (index == selected ? "> " : "  ") + stem;
+            if (record.valid) {
+                scoreLine =
+                    "    final: " + std::to_string(record.finalScore);
+            } else {
+                scoreLine = "  invalid record";
+            }
         }
-        writePadded(line.substr(0, kStatusWidth), kStatusWidth);
+        platform::gotoxy(1 + static_cast<int>(row) * 2, 0);
+        writePadded(nameLine.substr(0, kStatusWidth), kStatusWidth);
+        platform::gotoxy(2 + static_cast<int>(row) * 2, 0);
+        writePadded(scoreLine.substr(0, kStatusWidth), kStatusWidth);
     }
 
-    platform::gotoxy(1 + static_cast<int>(kRecordsPerPage), 0);
+    platform::gotoxy(kConsoleHeight - 3, 0);
     writePadded("w/s:select a/d:page", kStatusWidth);
-    platform::gotoxy(2 + static_cast<int>(kRecordsPerPage), 0);
+    platform::gotoxy(kConsoleHeight - 2, 0);
     writePadded("enter:load q:back", kStatusWidth);
-    platform::gotoxy(3 + static_cast<int>(kRecordsPerPage), 0);
+    platform::gotoxy(kConsoleHeight - 1, 0);
     writePadded(message.substr(0, kStatusWidth), kStatusWidth);
     std::cout << std::flush;
 }
@@ -1082,16 +1106,34 @@ bool initializeRecord() {
     const std::string suffix = kRecordSuffix;
 
     const std::vector<std::string> files = platform::listFiles(recordDirectory);
-    std::vector<std::string> records;
+    std::vector<std::string> fileNames;
     for (const std::string& fileName : files) {
         if (fileName.size() <= suffix.size() ||
             fileName.compare(fileName.size() - suffix.size(), suffix.size(),
                              suffix) != 0) {
             continue;
         }
-        records.push_back(fileName);
+        fileNames.push_back(fileName);
     }
-    std::sort(records.begin(), records.end());
+    std::sort(fileNames.begin(), fileNames.end());
+
+    std::vector<RecordInfo> records;
+    records.reserve(fileNames.size());
+    for (const std::string& fileName : fileNames) {
+        RecordInfo record;
+        record.fileName = fileName;
+        record.finalScore = 0;
+        record.valid = false;
+
+        std::vector<HistoryEntry> loaded;
+        const std::string recordPath =
+            platform::joinPath(recordDirectory, fileName);
+        if (readRecord(recordPath, loaded)) {
+            record.finalScore = loaded.back().score;
+            record.valid = true;
+        }
+        records.push_back(record);
+    }
 
     platform::enableRawInput();
 
@@ -1135,13 +1177,10 @@ bool initializeRecord() {
             }
             drawRecordMenu(records, selected, message);
         } else if (ch == '\n' || ch == '\r') {
-            const std::string recordPath =
-                platform::joinPath(recordDirectory, records[selected]);
-            std::ifstream in(recordPath.c_str());
+            const std::string recordPath = platform::joinPath(
+                recordDirectory, records[selected].fileName);
             std::vector<HistoryEntry> loaded;
-            std::string header;
-            if (in && (in >> header) &&
-                readHistoryEntries(in, header, loaded) && !loaded.empty()) {
+            if (readRecord(recordPath, loaded)) {
                 history.swap(loaded);
                 return true;
             }
