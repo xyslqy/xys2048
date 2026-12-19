@@ -1,6 +1,6 @@
 // 2048 for Windows and Linux, C++14.
 //
-// Controls: w/a/s/d move, z undo, q save and exit, Ctrl+C exit.
+// Controls: w/a/s/d or arrow keys move, z undo, q save and exit, Ctrl+C exit.
 //
 // Linux / MinGW:
 //   g++ -std=c++14 -O2 -Wall -Wextra main.cpp -o 2048
@@ -212,7 +212,21 @@ bool keyAvailable() {
 }
 
 int readKey() {
-    return _getch();
+    const int key = _getch();
+    if (key != 0 && key != 0xE0) return key;
+
+    switch (_getch()) {
+    case 72:
+        return 'w';
+    case 80:
+        return 's';
+    case 75:
+        return 'a';
+    case 77:
+        return 'd';
+    default:
+        return 0;
+    }
 }
 
 void sleepMs(int ms) {
@@ -292,12 +306,58 @@ bool keyAvailable() {
     return rc > 0 && (pfd.revents & (POLLIN | POLLHUP)) != 0;
 }
 
+bool readByteWithTimeout(unsigned char& ch, int timeoutMs) {
+    if (g_inputClosed) return false;
+
+    struct pollfd pfd;
+    pfd.fd = STDIN_FILENO;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    const int rc = ::poll(&pfd, 1, timeoutMs);
+    if (rc <= 0) return false;
+    if ((pfd.revents & POLLIN) == 0) {
+        if ((pfd.revents & POLLHUP) != 0) g_inputClosed = true;
+        return false;
+    }
+
+    const ssize_t n = ::read(STDIN_FILENO, &ch, 1);
+    if (n == 1) return true;
+    if (n == 0) g_inputClosed = true;
+    return false;
+}
+
 int readKey() {
     unsigned char ch = 0;
     const ssize_t n = ::read(STDIN_FILENO, &ch, 1);
-    if (n == 1) return static_cast<int>(ch);
-    if (n == 0) g_inputClosed = true;
-    return -1;
+    if (n != 1) {
+        if (n == 0) g_inputClosed = true;
+        return -1;
+    }
+    if (ch != 0x1b) return static_cast<int>(ch);
+
+    unsigned char next = 0;
+    if (!readByteWithTimeout(next, 30)) return 0;
+    if (next != '[' && next != 'O') return static_cast<int>(next);
+
+    for (int i = 0; i < 16; ++i) {
+        unsigned char code = 0;
+        if (!readByteWithTimeout(code, 30)) return 0;
+        if (code >= 0x40 && code <= 0x7E) {
+            switch (code) {
+            case 'A':
+                return 'w';
+            case 'B':
+                return 's';
+            case 'C':
+                return 'd';
+            case 'D':
+                return 'a';
+            default:
+                return 0;
+            }
+        }
+    }
+    return 0;
 }
 
 void sleepMs(int ms) {
@@ -1199,10 +1259,13 @@ void drawRecordMenu(const std::vector<RecordInfo>& records,
                 scoreLine = "  invalid record";
             }
         }
+        const bool isSelected = index < records.size() && index == selected;
+        if (isSelected) platform::setColor(11);
         platform::gotoxy(1 + static_cast<int>(row) * 2, 0);
         writePadded(nameLine.substr(0, kStatusWidth), kStatusWidth);
         platform::gotoxy(2 + static_cast<int>(row) * 2, 0);
         writePadded(scoreLine.substr(0, kStatusWidth), kStatusWidth);
+        if (isSelected) platform::resetColor();
     }
 
     platform::gotoxy(kConsoleHeight - 3, 0);
@@ -1229,7 +1292,7 @@ bool initializeRecord() {
         }
         fileNames.push_back(fileName);
     }
-    std::sort(fileNames.begin(), fileNames.end());
+    std::sort(fileNames.rbegin(), fileNames.rend());
 
     std::vector<RecordInfo> records;
     records.reserve(fileNames.size());
@@ -1466,26 +1529,55 @@ int watchRecord() {
     return 0;
 }
 
+void drawMenu(std::size_t selected) {
+    static const char* const kMenuItems[] = {
+        "play", "watch record", "scoreboard", "exit"};
+    const std::size_t itemCount = sizeof(kMenuItems) / sizeof(kMenuItems[0]);
+
+    platform::clearScreen();
+    platform::gotoxy(0, 0);
+    std::cout << "Select mode:";
+
+    for (std::size_t index = 0; index < itemCount; ++index) {
+        platform::gotoxy(2 + static_cast<int>(index), 0);
+        if (index == selected) platform::setColor(11);
+        const std::string line =
+            std::string(index == selected ? "> " : "  ") + kMenuItems[index];
+        writePadded(line, kStatusWidth);
+        if (index == selected) platform::resetColor();
+    }
+
+    platform::gotoxy(kConsoleHeight - 1, 0);
+    writePadded("up/down:select enter:ok", kStatusWidth);
+    std::cout << std::flush;
+}
+
 char getMenuKey() {
     if (platform::interrupted() || platform::inputClosed()) return 0;
     platform::enableRawInput();
-    platform::clearScreen();
     platform::setCursorVisible(false);
-    platform::gotoxy(0, 0);
-    std::cout << "Press number key to choose mode.\n"
-              << "1.play\n"
-              << "2.watch record\n"
-              << "3.scoreboard\n"
-              << "4.exit\n";
+
+    static const char kMenuKeys[] = "1234";
+    const std::size_t itemCount = sizeof(kMenuKeys) - 1;
+    std::size_t selected = 0;
+    drawMenu(selected);
+
     while (!platform::interrupted() && !platform::inputClosed()) {
         if (!platform::keyAvailable()) {
             platform::sleepMs(kTickMs);
             continue;
         }
         const int key = platform::readKey();
+        if (key < 0) break;
         const char ch = static_cast<char>(key);
-        if (ch == '1' || ch == '2' || ch == '3' || ch == '4') {
-            return ch;
+        if (ch == 'w' && selected > 0) {
+            --selected;
+            drawMenu(selected);
+        } else if (ch == 's' && selected + 1 < itemCount) {
+            ++selected;
+            drawMenu(selected);
+        } else if (ch == '\n' || ch == '\r') {
+            return kMenuKeys[selected];
         }
     }
     return 0;
