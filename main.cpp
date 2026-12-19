@@ -509,6 +509,11 @@ constexpr int kBoardLeft = 3;
 constexpr int kRowSpacing = 2;
 constexpr int kColumnSpacing = 5;
 constexpr int kTileWidth = 4;
+constexpr int kBorderLeft = kBoardLeft - 1;
+constexpr int kBorderRight =
+    kBoardLeft + (kBoardSize - 1) * kColumnSpacing + kTileWidth;
+constexpr int kBorderTop = kBoardTop - 1;
+constexpr int kBorderBottom = kBoardTop + (kBoardSize - 1) * kRowSpacing + 1;
 constexpr int kGameOverRow = kConsoleHeight - 2;
 constexpr int kTickMs = 10;
 
@@ -521,42 +526,56 @@ struct HistoryEntry {
 
 struct RecordInfo {
     std::string fileName;
-    int finalScore;
-    bool valid;
+    int finalScore = 0;
+    bool valid = false;
+};
+
+struct ScoreEntry {
+    std::string name;
+    int score;
 };
 
 enum class Direction { Up, Down, Left, Right };
+
+enum class MenuOption { Play, WatchRecord, Scoreboard, Exit, None };
 
 struct Cell {
     int row;
     int col;
 };
 
-const char kHistoryMagic[] = "HISTORY_V2";
+const char kHistoryMagicV2[] = "HISTORY_V2";
 const char kHistoryMagicV3[] = "HISTORY_V3";
 const char kHistoryMagicV4[] = "HISTORY_V4";
 const char kScoreDirectory[] = "scores";
 const char kHistoryDirectory[] = "histories";
 const char kRecordDirectory[] = "records";
+const char kScoreSuffix[] = ".score";
 const char kRecordSuffix[] = ".record";
 constexpr std::size_t kRecordsPerPage = 4;
 constexpr std::size_t kLeaderboardPageSize = 8;
 const std::vector<int> kNewTileValues{2, 2, 2, 2, 2, 2, 2, 2, 2, 4};
 
+// Current game state.
 Board board{};
 int score = 0;
 int maxScore = 0;
-int showPosition = 0;
+unsigned int gameSeed = 0;
+std::mt19937 rng;
+
+// Current user and save paths.
 std::string username;
 std::string scorePath;
 std::string historyPath;
+
 // Every saved state, from the initial board to the current move.
 std::vector<HistoryEntry> history;
 bool historyAppendable = false;
+int recordPosition = 0;
+
+// Set when the most recent disk write failed.
 bool historySaveFailed = false;
 bool maxScoreSaveFailed = false;
-unsigned int gameSeed = 0;
-std::mt19937 rng;
 
 template <typename T>
 const T& randomElement(const std::vector<T>& values) {
@@ -569,6 +588,37 @@ const T& randomElement(const std::vector<T>& values) {
 unsigned int makeRandomSeed() {
     std::random_device device;
     return static_cast<unsigned int>(device());
+}
+
+int waitForKey() {
+    while (!platform::interrupted() && !platform::inputClosed()) {
+        if (platform::keyAvailable()) return platform::readKey();
+        platform::sleepMs(kTickMs);
+    }
+    return -1;
+}
+
+char pollKey(const char* allowed) {
+    if (!platform::keyAvailable()) return '\0';
+
+    const int key = platform::readKey();
+    if (key < 0) return '\0';
+
+    const char ch = static_cast<char>(key);
+    for (const char* p = allowed; *p != '\0'; ++p) {
+        if (ch == *p) return ch;
+    }
+    return '\0';
+}
+
+bool hasSuffix(const std::string& text, const std::string& suffix) {
+    return text.size() > suffix.size() &&
+           text.compare(text.size() - suffix.size(), suffix.size(), suffix) ==
+               0;
+}
+
+std::size_t pageCountFor(std::size_t count, std::size_t pageSize) {
+    return (count + pageSize - 1) / pageSize;
 }
 
 std::string currentDateTime() {
@@ -641,7 +691,7 @@ bool readAppendHistoryEntries(std::istream& in,
 bool readHistoryEntries(std::istream& in, const std::string& header,
                         std::vector<HistoryEntry>& loaded,
                         unsigned int* seedOut = nullptr) {
-    if (header == kHistoryMagic) {
+    if (header == kHistoryMagicV2) {
         std::size_t count = 0;
         if (!(in >> count) || count == 0) return false;
 
@@ -697,7 +747,8 @@ bool readRecord(const std::string& path, std::vector<HistoryEntry>& loaded) {
     return readHistoryEntries(in, header, loaded) && !loaded.empty();
 }
 
-bool loadHistory(const std::string& path = historyPath) {
+bool loadHistory() {
+    const std::string& path = historyPath;
     if (!platform::fileExists(path)) return false;
 
     std::ifstream in(path.c_str());
@@ -821,17 +872,13 @@ bool readUsername() {
     return false;
 }
 
-std::vector<std::pair<std::string, int>> loadScoreboard() {
-    const std::string suffix = ".score";
-    std::vector<std::pair<std::string, int>> scores;
+std::vector<ScoreEntry> loadScoreboard() {
+    const std::string suffix = kScoreSuffix;
+    std::vector<ScoreEntry> scores;
 
     const std::vector<std::string> files = platform::listFiles(kScoreDirectory);
     for (const std::string& fileName : files) {
-        if (fileName.size() <= suffix.size() ||
-            fileName.compare(fileName.size() - suffix.size(), suffix.size(),
-                             suffix) != 0) {
-            continue;
-        }
+        if (!hasSuffix(fileName, suffix)) continue;
 
         const std::string fullPath =
             platform::joinPath(kScoreDirectory, fileName);
@@ -841,17 +888,16 @@ std::vector<std::pair<std::string, int>> loadScoreboard() {
         int value = 0;
         if (!(in >> value)) continue;
 
-        scores.push_back(std::make_pair(
-            fileName.substr(0, fileName.size() - suffix.size()), value));
+        scores.push_back(ScoreEntry{
+            fileName.substr(0, fileName.size() - suffix.size()), value});
     }
 
     std::sort(scores.begin(), scores.end(),
-              [](const std::pair<std::string, int>& left,
-                 const std::pair<std::string, int>& right) {
-                  if (left.second != right.second) {
-                      return left.second > right.second;
+              [](const ScoreEntry& left, const ScoreEntry& right) {
+                  if (left.score != right.score) {
+                      return left.score > right.score;
                   }
-                  return left.first < right.first;
+                  return left.name < right.name;
               });
     return scores;
 }
@@ -997,7 +1043,7 @@ bool directionFromKey(char key, Direction& direction) {
     }
 }
 
-void handleKey(char key) {
+void handleGameKey(char key) {
     if (key == 'z') {
         historySaveFailed = !undoMove();
         return;
@@ -1015,39 +1061,12 @@ void handleKey(char key) {
     historySaveFailed = !saveHistory();
 }
 
-void handleKeyRecord(char key) {
+void handleRecordKey(char key) {
     if (key == 'a') {
-        showPosition = std::max(0, showPosition - 1);
+        recordPosition = std::max(0, recordPosition - 1);
     } else if (key == 'd') {
-        showPosition = std::min((int)history.size() - 1, showPosition + 1);
+        recordPosition = std::min((int)history.size() - 1, recordPosition + 1);
     }
-}
-
-char pollGameKey() {
-    if (!platform::keyAvailable()) return '\0';
-
-    const int key = platform::readKey();
-    if (key < 0) return '\0';
-
-    const char ch = static_cast<char>(key);
-    if (ch == 'w' || ch == 'a' || ch == 's' || ch == 'd' || ch == 'z' ||
-        ch == 'q') {
-        return ch;
-    }
-    return '\0';
-}
-
-char pollRecordKey() {
-    if (!platform::keyAvailable()) return '\0';
-
-    const int key = platform::readKey();
-    if (key < 0) return '\0';
-
-    const char ch = static_cast<char>(key);
-    if (ch == 'q' || ch == 'a' || ch == 'd') {
-        return ch;
-    }
-    return '\0';
 }
 
 bool isGameOver() {
@@ -1115,31 +1134,35 @@ void writeTile(int value) {
     platform::resetColor();
 }
 
-void drawBorder() {
-    const int left = kBoardLeft - 1;
-    const int right =
-        kBoardLeft + (kBoardSize - 1) * kColumnSpacing + kTileWidth;
-    const int top = kBoardTop - 1;
-    const int bottom = kBoardTop + (kBoardSize - 1) * kRowSpacing + 1;
+void drawBoard(const Board& target) {
+    for (int row = 0; row < kBoardSize; ++row) {
+        for (int col = 0; col < kBoardSize; ++col) {
+            platform::gotoxy(kBoardTop + row * kRowSpacing,
+                             kBoardLeft + col * kColumnSpacing);
+            writeTile(target[row][col]);
+        }
+    }
+}
 
+void drawBorder() {
     platform::setColor(15);
 
-    platform::gotoxy(top, left);
+    platform::gotoxy(kBorderTop, kBorderLeft);
     std::cout << '+';
-    for (int col = left + 1; col < right; ++col)
+    for (int col = kBorderLeft + 1; col < kBorderRight; ++col)
         std::cout << '-';
     std::cout << '+';
 
-    for (int row = top + 1; row < bottom; ++row) {
-        platform::gotoxy(row, left);
+    for (int row = kBorderTop + 1; row < kBorderBottom; ++row) {
+        platform::gotoxy(row, kBorderLeft);
         std::cout << '|';
-        platform::gotoxy(row, right);
+        platform::gotoxy(row, kBorderRight);
         std::cout << '|';
     }
 
-    platform::gotoxy(bottom, left);
+    platform::gotoxy(kBorderBottom, kBorderLeft);
     std::cout << '+';
-    for (int col = left + 1; col < right; ++col)
+    for (int col = kBorderLeft + 1; col < kBorderRight; ++col)
         std::cout << '-';
     std::cout << '+';
 
@@ -1147,14 +1170,23 @@ void drawBorder() {
     std::cout << std::flush;
 }
 
+std::string saveFailureNotice(bool archiveFailed) {
+    if (archiveFailed) return "Archive failed.";
+    if (historySaveFailed) return "Save history failed.";
+    if (maxScoreSaveFailed) return "Save score failed.";
+    return "";
+}
+
+void showMessageAndWait(const std::string& message) {
+    platform::clearScreen();
+    platform::setCursorVisible(true);
+    platform::gotoxy(0, 0);
+    std::cout << message << std::flush;
+    platform::waitForEnter();
+}
+
 void display() {
-    for (int row = 0; row < kBoardSize; ++row) {
-        for (int col = 0; col < kBoardSize; ++col) {
-            platform::gotoxy(kBoardTop + row * kRowSpacing,
-                             kBoardLeft + col * kColumnSpacing);
-            writeTile(board[row][col]);
-        }
-    }
+    drawBoard(board);
 
     platform::gotoxy(0, 0);
     if (score > maxScore) {
@@ -1165,14 +1197,8 @@ void display() {
     std::cout << '\n';
     writePadded("score: " + std::to_string(score), kStatusWidth);
 
-    std::string notice;
-    if (historySaveFailed) {
-        notice = "Save history failed.";
-    } else if (maxScoreSaveFailed) {
-        notice = "Save score failed.";
-    }
     platform::gotoxy(2, 0);
-    writePadded(notice, kStatusWidth);
+    writePadded(saveFailureNotice(false), kStatusWidth);
 
     platform::gotoxy(kConsoleHeight - 2, 0);
     writePadded("w/a/s/d:move z:undo", kStatusWidth);
@@ -1182,18 +1208,12 @@ void display() {
 }
 
 void displayRecord() {
-    for (int row = 0; row < kBoardSize; ++row) {
-        for (int col = 0; col < kBoardSize; ++col) {
-            platform::gotoxy(kBoardTop + row * kRowSpacing,
-                             kBoardLeft + col * kColumnSpacing);
-            writeTile(history[showPosition].board[row][col]);
-        }
-    }
+    drawBoard(history[recordPosition].board);
     platform::gotoxy(0, 0);
-    writePadded("score: " + std::to_string(history[showPosition].score),
+    writePadded("score: " + std::to_string(history[recordPosition].score),
                 kStatusWidth);
     platform::gotoxy(1, 0);
-    writePadded("steps: " + std::to_string(showPosition + 1) + "/" +
+    writePadded("steps: " + std::to_string(recordPosition + 1) + "/" +
                     std::to_string(history.size()),
                 kStatusWidth);
 
@@ -1215,16 +1235,8 @@ void showGameOver() {
     platform::gotoxy(kConsoleHeight - 1, 0);
     writePadded("", kStatusWidth);
 
-    std::string notice;
-    if (!archived) {
-        notice = "Archive failed.";
-    } else if (historySaveFailed) {
-        notice = "Save history failed.";
-    } else if (maxScoreSaveFailed) {
-        notice = "Save score failed.";
-    }
     platform::gotoxy(2, 0);
-    writePadded(notice, kStatusWidth);
+    writePadded(saveFailureNotice(!archived), kStatusWidth);
     std::cout << std::flush;
 }
 
@@ -1255,7 +1267,7 @@ bool initializeWindow() {
     return true;
 }
 
-bool initializeGame() {
+void initializeGame() {
     maxScore = loadMaxScore();
     historySaveFailed = false;
     maxScoreSaveFailed = false;
@@ -1273,13 +1285,11 @@ bool initializeGame() {
 
     platform::clearScreen();
     drawBorder();
-    return true;
 }
 
 void drawRecordMenu(const std::vector<RecordInfo>& records,
                     std::size_t selected, const std::string& message) {
-    const std::size_t pageCount =
-        (records.size() + kRecordsPerPage - 1) / kRecordsPerPage;
+    const std::size_t pageCount = pageCountFor(records.size(), kRecordsPerPage);
     const std::size_t page = selected / kRecordsPerPage;
     const std::string suffix = kRecordSuffix;
 
@@ -1331,12 +1341,7 @@ bool initializeRecord() {
     const std::vector<std::string> files = platform::listFiles(recordDirectory);
     std::vector<std::string> fileNames;
     for (const std::string& fileName : files) {
-        if (fileName.size() <= suffix.size() ||
-            fileName.compare(fileName.size() - suffix.size(), suffix.size(),
-                             suffix) != 0) {
-            continue;
-        }
-        fileNames.push_back(fileName);
+        if (hasSuffix(fileName, suffix)) fileNames.push_back(fileName);
     }
     std::sort(fileNames.rbegin(), fileNames.rend());
 
@@ -1345,8 +1350,6 @@ bool initializeRecord() {
     for (const std::string& fileName : fileNames) {
         RecordInfo record;
         record.fileName = fileName;
-        record.finalScore = 0;
-        record.valid = false;
 
         std::vector<HistoryEntry> loaded;
         const std::string recordPath =
@@ -1361,33 +1364,22 @@ bool initializeRecord() {
     platform::enableRawInput();
 
     if (records.empty()) {
-        platform::clearScreen();
-        platform::setCursorVisible(true);
-        platform::gotoxy(0, 0);
-        std::cout << "No records found.\nPress Enter to return menu..."
-                  << std::flush;
-        platform::waitForEnter();
+        showMessageAndWait("No records found.\nPress Enter to return menu...");
         return false;
     }
 
+    const std::size_t pageCount = pageCountFor(records.size(), kRecordsPerPage);
     std::size_t selected = 0;
     std::string message;
     drawRecordMenu(records, selected, message);
 
     while (!platform::interrupted() && !platform::inputClosed()) {
-        if (!platform::keyAvailable()) {
-            platform::sleepMs(kTickMs);
-            continue;
-        }
-
-        const int key = platform::readKey();
+        const int key = waitForKey();
         if (key < 0) break;
 
         const char ch = static_cast<char>(key);
         if (ch == 'w' || ch == 's' || ch == 'a' || ch == 'd') {
             message.clear();
-            const std::size_t pageCount =
-                (records.size() + kRecordsPerPage - 1) / kRecordsPerPage;
             const std::size_t page = selected / kRecordsPerPage;
             if (ch == 'w' && selected > 0) {
                 --selected;
@@ -1417,10 +1409,9 @@ bool initializeRecord() {
     return false;
 }
 
-void drawLeaderboard(const std::vector<std::pair<std::string, int>>& scores,
-                     std::size_t page) {
+void drawLeaderboard(const std::vector<ScoreEntry>& scores, std::size_t page) {
     const std::size_t pageCount =
-        (scores.size() + kLeaderboardPageSize - 1) / kLeaderboardPageSize;
+        pageCountFor(scores.size(), kLeaderboardPageSize);
 
     platform::clearScreen();
     platform::gotoxy(0, 0);
@@ -1433,8 +1424,9 @@ void drawLeaderboard(const std::vector<std::pair<std::string, int>>& scores,
         const std::size_t index = page * kLeaderboardPageSize + row;
         std::string line;
         if (index < scores.size()) {
-            const std::string& name = scores[index].first;
-            const std::string scoreText = std::to_string(scores[index].second);
+            const ScoreEntry& entry = scores[index];
+            const std::string& name = entry.name;
+            const std::string scoreText = std::to_string(entry.score);
             const std::string prefix = std::to_string(index + 1) + ". ";
 
             std::size_t room = 0;
@@ -1465,30 +1457,20 @@ void drawLeaderboard(const std::vector<std::pair<std::string, int>>& scores,
 
 void showLeaderboard() {
     platform::enableRawInput();
-    const std::vector<std::pair<std::string, int>> scores = loadScoreboard();
+    const std::vector<ScoreEntry> scores = loadScoreboard();
 
     if (scores.empty()) {
-        platform::clearScreen();
-        platform::setCursorVisible(true);
-        platform::gotoxy(0, 0);
-        std::cout << "No scores found.\nPress Enter to return menu..."
-                  << std::flush;
-        platform::waitForEnter();
+        showMessageAndWait("No scores found.\nPress Enter to return menu...");
         return;
     }
 
     const std::size_t pageCount =
-        (scores.size() + kLeaderboardPageSize - 1) / kLeaderboardPageSize;
+        pageCountFor(scores.size(), kLeaderboardPageSize);
     std::size_t page = 0;
     drawLeaderboard(scores, page);
 
     while (!platform::interrupted() && !platform::inputClosed()) {
-        if (!platform::keyAvailable()) {
-            platform::sleepMs(kTickMs);
-            continue;
-        }
-
-        const int key = platform::readKey();
+        const int key = waitForKey();
         if (key < 0) break;
 
         const char ch = static_cast<char>(key);
@@ -1505,31 +1487,22 @@ void showLeaderboard() {
     }
 }
 
-} // namespace
-
-int gameMain() {
-    if (!initializeGame()) {
-        if (!platform::interrupted()) {
-            platform::setCursorVisible(true);
-            std::cout << "\nPress Enter to exit..." << std::flush;
-            platform::waitForEnter();
-        }
-        return platform::interrupted() ? 0 : 1;
-    }
-    if (platform::interrupted()) return 0;
+void gameMain() {
+    initializeGame();
+    if (platform::interrupted()) return;
 
     platform::enableRawInput();
 
     bool gameOver = false;
     while (!platform::interrupted() && !platform::inputClosed()) {
-        const char key = pollGameKey();
+        const char key = pollKey("wasdzq");
         if (key == 'q') {
             const bool saved = writeHistory();
             historySaveFailed = !saved;
             historyAppendable = saved;
-            if (saved) return 0;
+            if (saved) return;
         } else if (key != '\0') {
-            handleKey(key);
+            handleGameKey(key);
         }
 
         display();
@@ -1546,24 +1519,20 @@ int gameMain() {
         platform::setCursorVisible(true);
         platform::waitForEnter();
     }
-
-    return 0;
 }
 
-int watchRecord() {
-    if (!initializeRecord()) {
-        return 0;
-    }
-    if (platform::interrupted()) return 0;
+void watchRecord() {
+    if (!initializeRecord()) return;
+    if (platform::interrupted()) return;
 
     platform::enableRawInput();
     platform::clearScreen();
     drawBorder();
 
-    showPosition = 0;
+    recordPosition = 0;
     while (!platform::interrupted() && !platform::inputClosed()) {
-        const char key = pollRecordKey();
-        if (key != '\0') handleKeyRecord(key);
+        const char key = pollKey("qad");
+        if (key != '\0') handleRecordKey(key);
 
         displayRecord();
 
@@ -1572,23 +1541,33 @@ int watchRecord() {
         }
         platform::sleepMs(kTickMs);
     }
-    return 0;
 }
 
-void drawMenu(std::size_t selected) {
-    static const char* const kMenuItems[] = {"play", "watch record",
-                                             "scoreboard", "exit"};
-    const std::size_t itemCount = sizeof(kMenuItems) / sizeof(kMenuItems[0]);
+struct MenuEntry {
+    const char* label;
+    MenuOption option;
+};
 
+const MenuEntry kMenuEntries[] = {
+    {"play", MenuOption::Play},
+    {"watch record", MenuOption::WatchRecord},
+    {"scoreboard", MenuOption::Scoreboard},
+    {"exit", MenuOption::Exit},
+};
+
+constexpr std::size_t kMenuEntryCount =
+    sizeof(kMenuEntries) / sizeof(kMenuEntries[0]);
+
+void drawMenu(std::size_t selected) {
     platform::clearScreen();
     platform::gotoxy(0, 0);
     std::cout << "Select mode:";
 
-    for (std::size_t index = 0; index < itemCount; ++index) {
+    for (std::size_t index = 0; index < kMenuEntryCount; ++index) {
         platform::gotoxy(2 + static_cast<int>(index), 0);
         if (index == selected) platform::setColor(11);
-        const std::string line =
-            std::string(index == selected ? "> " : "  ") + kMenuItems[index];
+        const std::string line = std::string(index == selected ? "> " : "  ") +
+                                 kMenuEntries[index].label;
         writePadded(line, kStatusWidth);
         if (index == selected) platform::resetColor();
     }
@@ -1598,36 +1577,34 @@ void drawMenu(std::size_t selected) {
     std::cout << std::flush;
 }
 
-char getMenuKey() {
-    if (platform::interrupted() || platform::inputClosed()) return 0;
+MenuOption selectMenuOption() {
+    if (platform::interrupted() || platform::inputClosed()) {
+        return MenuOption::None;
+    }
     platform::enableRawInput();
     platform::setCursorVisible(false);
 
-    static const char kMenuKeys[] = "1234";
-    const std::size_t itemCount = sizeof(kMenuKeys) - 1;
     std::size_t selected = 0;
     drawMenu(selected);
 
     while (!platform::interrupted() && !platform::inputClosed()) {
-        if (!platform::keyAvailable()) {
-            platform::sleepMs(kTickMs);
-            continue;
-        }
-        const int key = platform::readKey();
+        const int key = waitForKey();
         if (key < 0) break;
         const char ch = static_cast<char>(key);
         if (ch == 'w' && selected > 0) {
             --selected;
             drawMenu(selected);
-        } else if (ch == 's' && selected + 1 < itemCount) {
+        } else if (ch == 's' && selected + 1 < kMenuEntryCount) {
             ++selected;
             drawMenu(selected);
         } else if (ch == '\n' || ch == '\r') {
-            return kMenuKeys[selected];
+            return kMenuEntries[selected].option;
         }
     }
-    return 0;
+    return MenuOption::None;
 }
+
+} // namespace
 
 int main() {
     platform::installSignalHandlers();
@@ -1656,15 +1633,13 @@ int main() {
     platform::setCursorVisible(false);
 
     while (true) {
-        const char key = getMenuKey();
-        if (key == '1') {
-            if (gameMain()) return 1;
-        } else if (key == '2') {
-            if (watchRecord()) return 1;
-        } else if (key == '3') {
+        const MenuOption option = selectMenuOption();
+        if (option == MenuOption::Play) {
+            gameMain();
+        } else if (option == MenuOption::WatchRecord) {
+            watchRecord();
+        } else if (option == MenuOption::Scoreboard) {
             showLeaderboard();
-        } else if (key == '4') {
-            return 0;
         } else {
             return 0;
         }
