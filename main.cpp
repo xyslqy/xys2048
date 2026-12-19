@@ -648,8 +648,8 @@ bool ensureDirectory(const std::string& path) {
 bool isValidUsername(const std::string& name) {
     if (name.empty()) return false;
     for (char ch : name) {
-        const bool letter = (ch >= 'a' && ch <= 'z') ||
-                            (ch >= 'A' && ch <= 'Z');
+        const bool letter =
+            (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z');
         const bool digit = ch >= '0' && ch <= '9';
         if (!letter && !digit && ch != '_' && ch != '-') return false;
     }
@@ -1079,8 +1079,7 @@ void drawRecordMenu(const std::vector<RecordInfo>& records,
                 0, record.fileName.size() - suffix.size());
             nameLine = (index == selected ? "> " : "  ") + stem;
             if (record.valid) {
-                scoreLine =
-                    "    final: " + std::to_string(record.finalScore);
+                scoreLine = "    final: " + std::to_string(record.finalScore);
             } else {
                 scoreLine = "  invalid record";
             }
@@ -1177,8 +1176,8 @@ bool initializeRecord() {
             }
             drawRecordMenu(records, selected, message);
         } else if (ch == '\n' || ch == '\r') {
-            const std::string recordPath = platform::joinPath(
-                recordDirectory, records[selected].fileName);
+            const std::string recordPath =
+                platform::joinPath(recordDirectory, records[selected].fileName);
             std::vector<HistoryEntry> loaded;
             if (readRecord(recordPath, loaded)) {
                 history.swap(loaded);
@@ -1201,8 +1200,8 @@ void drawLeaderboard(const std::vector<std::pair<std::string, int>>& scores,
 
     platform::clearScreen();
     platform::gotoxy(0, 0);
-    const std::string header = "Leaderboard " + std::to_string(page + 1) +
-                               '/' + std::to_string(pageCount);
+    const std::string header = "Leaderboard " + std::to_string(page + 1) + '/' +
+                               std::to_string(pageCount);
     writePadded(header, kStatusWidth);
 
     for (std::size_t row = 0; row < kLeaderboardPageSize; ++row) {
