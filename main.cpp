@@ -162,6 +162,48 @@ void clearScreen() {
     SetConsoleCursorPosition(h, home);
 }
 
+bool g_colorAttributesCaptured = false;
+WORD g_defaultAttributes = 0;
+
+WORD defaultConsoleAttributes() {
+    if (!g_colorAttributesCaptured) {
+        g_defaultAttributes = FOREGROUND_RED | FOREGROUND_GREEN |
+                              FOREGROUND_BLUE;
+        const HANDLE h = stdOutputHandle();
+        if (h != NULL) {
+            CONSOLE_SCREEN_BUFFER_INFO info;
+            if (GetConsoleScreenBufferInfo(h, &info)) {
+                g_defaultAttributes = info.wAttributes;
+            }
+        }
+        g_colorAttributesCaptured = true;
+    }
+    return g_defaultAttributes;
+}
+
+void setColor(int color) {
+    std::cout.flush();
+    const HANDLE h = stdOutputHandle();
+    if (h == NULL) return;
+
+    WORD attribute = 0;
+    if ((color & 1) != 0) attribute |= FOREGROUND_RED;
+    if ((color & 2) != 0) attribute |= FOREGROUND_GREEN;
+    if ((color & 4) != 0) attribute |= FOREGROUND_BLUE;
+    if ((color & 8) != 0) attribute |= FOREGROUND_INTENSITY;
+
+    const WORD base = defaultConsoleAttributes();
+    SetConsoleTextAttribute(h,
+                            static_cast<WORD>((base & 0xF0) | attribute));
+}
+
+void resetColor() {
+    std::cout.flush();
+    const HANDLE h = stdOutputHandle();
+    if (h == NULL) return;
+    SetConsoleTextAttribute(h, defaultConsoleAttributes());
+}
+
 void enableRawInput() {}
 void disableRawInput() {}
 
@@ -204,6 +246,16 @@ bool setConsoleSize(int, int) {
 
 void clearScreen() {
     std::cout << "\x1b[2J\x1b[H" << std::flush;
+}
+
+void setColor(int color) {
+    const int c = color & 15;
+    const int code = c < 8 ? 30 + c : 90 + (c - 8);
+    std::cout << "\x1b[" << code << 'm';
+}
+
+void resetColor() {
+    std::cout << "\x1b[0m";
 }
 
 bool enableRawInput() {
@@ -290,6 +342,7 @@ std::string readLine() {
 }
 
 void shutdownTerminal() {
+    resetColor();
     disableRawInput();
     setCursorVisible(true);
 }
@@ -390,14 +443,14 @@ namespace {
 
 constexpr int kBoardSize = 4;
 constexpr int kConsoleWidth = 24;
-constexpr int kConsoleHeight = 12;
+constexpr int kConsoleHeight = 14;
 constexpr int kStatusWidth = kConsoleWidth - 1;
-constexpr int kBoardTop = 3;
+constexpr int kBoardTop = 4;
 constexpr int kBoardLeft = 3;
 constexpr int kRowSpacing = 2;
 constexpr int kColumnSpacing = 5;
 constexpr int kTileWidth = 4;
-constexpr int kGameOverRow = 10;
+constexpr int kGameOverRow = kConsoleHeight - 2;
 constexpr int kTickMs = 10;
 
 using Board = std::array<std::array<int, kBoardSize>, kBoardSize>;
@@ -921,12 +974,73 @@ void writePadded(const std::string& text, std::size_t width) {
     }
 }
 
+int tileColor(int value) {
+    switch (value) {
+    case 2:
+        return 7;
+    case 4:
+        return 11;
+    case 8:
+        return 9;
+    case 16:
+        return 13;
+    case 32:
+        return 12;
+    case 64:
+        return 14;
+    case 128:
+        return 10;
+    case 256:
+        return 3;
+    case 512:
+        return 1;
+    case 1024:
+        return 5;
+    case 2048:
+        return 2;
+    default:
+        return 15;
+    }
+}
+
 void writeTile(int value) {
     if (value == 0) {
         writePadded("", kTileWidth);
         return;
     }
+    platform::setColor(tileColor(value));
     writePadded(std::to_string(value), kTileWidth);
+    platform::resetColor();
+}
+
+void drawBorder() {
+    const int left = kBoardLeft - 1;
+    const int right =
+        kBoardLeft + (kBoardSize - 1) * kColumnSpacing + kTileWidth;
+    const int top = kBoardTop - 1;
+    const int bottom = kBoardTop + (kBoardSize - 1) * kRowSpacing + 1;
+
+    platform::setColor(15);
+
+    platform::gotoxy(top, left);
+    std::cout << '+';
+    for (int col = left + 1; col < right; ++col) std::cout << '-';
+    std::cout << '+';
+
+    for (int row = top + 1; row < bottom; ++row) {
+        platform::gotoxy(row, left);
+        std::cout << '|';
+        platform::gotoxy(row, right);
+        std::cout << '|';
+    }
+
+    platform::gotoxy(bottom, left);
+    std::cout << '+';
+    for (int col = left + 1; col < right; ++col) std::cout << '-';
+    std::cout << '+';
+
+    platform::resetColor();
+    std::cout << std::flush;
 }
 
 void display() {
@@ -1052,6 +1166,7 @@ bool initializeGame() {
     }
 
     platform::clearScreen();
+    drawBorder();
     return true;
 }
 
@@ -1334,6 +1449,7 @@ int watchRecord() {
 
     platform::enableRawInput();
     platform::clearScreen();
+    drawBorder();
 
     showPosition = 0;
     while (!platform::interrupted() && !platform::inputClosed()) {
