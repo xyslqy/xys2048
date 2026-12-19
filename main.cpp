@@ -1,6 +1,6 @@
 // 2048 for Windows and Linux, C++14.
 //
-// Controls: w/a/s/d move, z undo, Ctrl+C exit.
+// Controls: w/a/s/d move, z undo, q save and exit, Ctrl+C exit.
 //
 // Linux / MinGW:
 //   g++ -std=c++14 -O2 -Wall -Wextra main.cpp -o 2048
@@ -860,7 +860,8 @@ char pollGameKey() {
     if (key < 0) return '\0';
 
     const char ch = static_cast<char>(key);
-    if (ch == 'w' || ch == 'a' || ch == 's' || ch == 'd' || ch == 'z') {
+    if (ch == 'w' || ch == 'a' || ch == 's' || ch == 'd' || ch == 'z' ||
+        ch == 'q') {
         return ch;
     }
     return '\0';
@@ -939,6 +940,11 @@ void display() {
     }
     platform::gotoxy(2, 0);
     writePadded(notice, kStatusWidth);
+
+    platform::gotoxy(kConsoleHeight - 2, 0);
+    writePadded("w/a/s/d:move z:undo", kStatusWidth);
+    platform::gotoxy(kConsoleHeight - 1, 0);
+    writePadded("q:save & exit", kStatusWidth);
     std::cout << std::flush;
 }
 
@@ -973,6 +979,8 @@ void showGameOver() {
 
     platform::gotoxy(kGameOverRow, 0);
     writePadded("Game Over  Enter:menu", kStatusWidth);
+    platform::gotoxy(kConsoleHeight - 1, 0);
+    writePadded("", kStatusWidth);
 
     std::string notice;
     if (!archived) {
@@ -1253,7 +1261,14 @@ int gameMain() {
     bool gameOver = false;
     while (!platform::interrupted() && !platform::inputClosed()) {
         const char key = pollGameKey();
-        if (key != '\0') handleKey(key);
+        if (key == 'q') {
+            const bool saved = writeHistory();
+            historySaveFailed = !saved;
+            historyAppendable = saved;
+            if (saved) return 0;
+        } else if (key != '\0') {
+            handleKey(key);
+        }
 
         display();
 
