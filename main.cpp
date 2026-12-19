@@ -167,8 +167,8 @@ WORD g_defaultAttributes = 0;
 
 WORD defaultConsoleAttributes() {
     if (!g_colorAttributesCaptured) {
-        g_defaultAttributes = FOREGROUND_RED | FOREGROUND_GREEN |
-                              FOREGROUND_BLUE;
+        g_defaultAttributes =
+            FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE;
         const HANDLE h = stdOutputHandle();
         if (h != NULL) {
             CONSOLE_SCREEN_BUFFER_INFO info;
@@ -193,8 +193,7 @@ void setColor(int color) {
     if ((color & 8) != 0) attribute |= FOREGROUND_INTENSITY;
 
     const WORD base = defaultConsoleAttributes();
-    SetConsoleTextAttribute(h,
-                            static_cast<WORD>((base & 0xF0) | attribute));
+    SetConsoleTextAttribute(h, static_cast<WORD>((base & 0xF0) | attribute));
 }
 
 void resetColor() {
@@ -535,6 +534,7 @@ struct Cell {
 
 const char kHistoryMagic[] = "HISTORY_V2";
 const char kHistoryMagicV3[] = "HISTORY_V3";
+const char kHistoryMagicV4[] = "HISTORY_V4";
 const char kScoreDirectory[] = "scores";
 const char kHistoryDirectory[] = "histories";
 const char kRecordDirectory[] = "records";
@@ -555,14 +555,20 @@ std::vector<HistoryEntry> history;
 bool historyAppendable = false;
 bool historySaveFailed = false;
 bool maxScoreSaveFailed = false;
+unsigned int gameSeed = 0;
+std::mt19937 rng;
 
 template <typename T>
 const T& randomElement(const std::vector<T>& values) {
     assert(!values.empty());
-    static thread_local std::mt19937 gen{std::random_device{}()};
     std::uniform_int_distribution<std::size_t> distribution(0,
                                                             values.size() - 1);
-    return values[distribution(gen)];
+    return values[distribution(rng)];
+}
+
+unsigned int makeRandomSeed() {
+    std::random_device device;
+    return static_cast<unsigned int>(device());
 }
 
 std::string currentDateTime() {
@@ -605,8 +611,36 @@ bool parseCount(const std::string& text, std::size_t& count) {
     return !(in >> extra);
 }
 
+bool readAppendHistoryEntries(std::istream& in,
+                              std::vector<HistoryEntry>& loaded) {
+    while (true) {
+        int first = 0;
+        if (!(in >> first)) {
+            if (in.eof()) break;
+            return false;
+        }
+
+        HistoryEntry entry{};
+        entry.board[0][0] = first;
+        bool ok = true;
+        for (int row = 0; row < kBoardSize && ok; ++row) {
+            for (int col = 0; col < kBoardSize; ++col) {
+                if (row == 0 && col == 0) continue;
+                if (!(in >> entry.board[row][col])) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if (!ok || !(in >> entry.score)) return false;
+        loaded.push_back(entry);
+    }
+    return !loaded.empty();
+}
+
 bool readHistoryEntries(std::istream& in, const std::string& header,
-                        std::vector<HistoryEntry>& loaded) {
+                        std::vector<HistoryEntry>& loaded,
+                        unsigned int* seedOut = nullptr) {
     if (header == kHistoryMagic) {
         std::size_t count = 0;
         if (!(in >> count) || count == 0) return false;
@@ -621,29 +655,14 @@ bool readHistoryEntries(std::istream& in, const std::string& header,
     }
 
     if (header == kHistoryMagicV3) {
-        while (true) {
-            int first = 0;
-            if (!(in >> first)) {
-                if (in.eof()) break;
-                return false;
-            }
+        return readAppendHistoryEntries(in, loaded);
+    }
 
-            HistoryEntry entry{};
-            entry.board[0][0] = first;
-            bool ok = true;
-            for (int row = 0; row < kBoardSize && ok; ++row) {
-                for (int col = 0; col < kBoardSize; ++col) {
-                    if (row == 0 && col == 0) continue;
-                    if (!(in >> entry.board[row][col])) {
-                        ok = false;
-                        break;
-                    }
-                }
-            }
-            if (!ok || !(in >> entry.score)) return false;
-            loaded.push_back(entry);
-        }
-        return !loaded.empty();
+    if (header == kHistoryMagicV4) {
+        unsigned int seed = 0;
+        if (!(in >> seed)) return false;
+        if (seedOut != nullptr) *seedOut = seed;
+        return readAppendHistoryEntries(in, loaded);
     }
 
     // Legacy unversioned format: count, boards..., final score.
@@ -688,12 +707,20 @@ bool loadHistory(const std::string& path = historyPath) {
     if (!(in >> header)) return false;
 
     std::vector<HistoryEntry> loaded;
-    if (!readHistoryEntries(in, header, loaded)) return false;
+    unsigned int loadedSeed = 0;
+    if (!readHistoryEntries(in, header, loaded, &loadedSeed)) return false;
 
     history.swap(loaded);
     board = history.back().board;
     score = history.back().score;
-    historyAppendable = (header == kHistoryMagicV3);
+    if (header == kHistoryMagicV4) {
+        gameSeed = loadedSeed;
+        historyAppendable = true;
+    } else {
+        gameSeed = makeRandomSeed();
+        historyAppendable = false;
+    }
+    rng.seed(gameSeed);
     return true;
 }
 
@@ -706,7 +733,8 @@ void writeEntry(std::ostream& out, const HistoryEntry& entry) {
 bool writeHistory() {
     std::ofstream out(historyPath.c_str());
     if (!out) return false;
-    out << kHistoryMagicV3 << '\n';
+    out << kHistoryMagicV4 << '\n';
+    out << gameSeed << '\n';
     for (const HistoryEntry& entry : history) {
         writeEntry(out, entry);
     }
@@ -852,6 +880,19 @@ bool archiveHistory() {
 
 // Game mechanics
 
+unsigned int boardSeed() {
+    unsigned int hash = 2166136261u;
+    hash = (hash ^ gameSeed) * 16777619u;
+    for (int row = 0; row < kBoardSize; ++row) {
+        for (int col = 0; col < kBoardSize; ++col) {
+            hash =
+                (hash ^ static_cast<unsigned int>(board[row][col])) * 16777619u;
+        }
+    }
+    hash = (hash ^ static_cast<unsigned int>(score)) * 16777619u;
+    return hash;
+}
+
 void spawnTile() {
     std::vector<std::pair<int, int>> emptyCells;
     emptyCells.reserve(kBoardSize * kBoardSize);
@@ -969,6 +1010,7 @@ void handleKey(char key) {
     moveBoard(direction);
     if (board == previous) return;
 
+    rng.seed(boardSeed());
     spawnTile();
     historySaveFailed = !saveHistory();
 }
@@ -1084,7 +1126,8 @@ void drawBorder() {
 
     platform::gotoxy(top, left);
     std::cout << '+';
-    for (int col = left + 1; col < right; ++col) std::cout << '-';
+    for (int col = left + 1; col < right; ++col)
+        std::cout << '-';
     std::cout << '+';
 
     for (int row = top + 1; row < bottom; ++row) {
@@ -1096,7 +1139,8 @@ void drawBorder() {
 
     platform::gotoxy(bottom, left);
     std::cout << '+';
-    for (int col = left + 1; col < right; ++col) std::cout << '-';
+    for (int col = left + 1; col < right; ++col)
+        std::cout << '-';
     std::cout << '+';
 
     platform::resetColor();
@@ -1216,6 +1260,8 @@ bool initializeGame() {
     historySaveFailed = false;
     maxScoreSaveFailed = false;
     if (!loadHistory()) {
+        gameSeed = makeRandomSeed();
+        rng.seed(gameSeed);
         history.clear();
         board = Board{};
         score = 0;
@@ -1530,8 +1576,8 @@ int watchRecord() {
 }
 
 void drawMenu(std::size_t selected) {
-    static const char* const kMenuItems[] = {
-        "play", "watch record", "scoreboard", "exit"};
+    static const char* const kMenuItems[] = {"play", "watch record",
+                                             "scoreboard", "exit"};
     const std::size_t itemCount = sizeof(kMenuItems) / sizeof(kMenuItems[0]);
 
     platform::clearScreen();
